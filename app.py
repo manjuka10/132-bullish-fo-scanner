@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import yfinance as yf
-import requests, re, io
+import requests, re, io, zipfile
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -16,101 +16,116 @@ st.warning("Research scanner only. Targets refer to the underlying share price. 
 @st.cache_data(ttl=1800, show_spinner=False)
 def load_universe():
     """
-    Download the official NSE daily F&O MII contract file directly from NSE archives.
-    The stock universe is derived only from stock futures/options instrument rows.
-    No hardcoded stock list or third-party fallback is used.
+    Build the F&O stock universe only from official NSE files.
+    1) Try the NSE MII contract master.
+    2) If its schema cannot be parsed, use the official NSE UDiFF daily F&O bhavcopy.
+    No manually maintained symbols or third-party stock list is used.
     """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
-        "Accept": "text/csv,application/gzip,application/octet-stream,*/*",
+        "Accept": "text/csv,application/gzip,application/zip,application/octet-stream,*/*",
         "Referer": "https://www.nseindia.com/all-reports-derivatives"
     }
     session = requests.Session()
     session.headers.update(headers)
-
     today = datetime.now(IST).date()
     errors = []
 
-    # NSE contract file is dated DDMMYYYY. Try recent calendar dates to skip weekends/holidays
-    # and allow for the latest file not yet being published.
+    def normalise_columns(frame):
+        frame.columns = [str(c).strip() for c in frame.columns]
+        return {
+            re.sub(r"[^a-z0-9]", "", c.lower()): c
+            for c in frame.columns
+        }
+
+    def get_col(cols, candidates):
+        return next((cols[k] for k in candidates if k in cols), None)
+
+    # First choice: official MII F&O contract master.
     for days_back in range(0, 15):
         file_date = today - pd.Timedelta(days=days_back)
         date_tag = file_date.strftime("%d%m%Y")
         url = f"https://nsearchives.nseindia.com/content/fo/NSE_FO_contract_{date_tag}.csv.gz"
-
         try:
             response = session.get(url, timeout=25)
             if response.status_code == 404:
                 continue
             response.raise_for_status()
             if not response.content:
-                errors.append(f"{date_tag}: empty response")
                 continue
 
             try:
                 frame = pd.read_csv(io.BytesIO(response.content), compression="gzip", low_memory=False)
             except Exception:
-                # Some proxies transparently decompress gzip responses.
                 frame = pd.read_csv(io.BytesIO(response.content), low_memory=False)
 
-            frame.columns = [str(c).strip() for c in frame.columns]
-            cols = {c.lower().replace("_", "").replace(" ", ""): c for c in frame.columns}
+            cols = normalise_columns(frame)
+            sym_col = get_col(cols, ["tckrsymb", "symbol", "underlying", "undrlyg", "underlyingsymbol"])
+            type_col = get_col(cols, ["fininstrmtp", "fininstrmtyp", "instrument", "instrumenttype", "instrumenttyp", "insttype"])
 
-            symbol_col = next(
-                (cols[k] for k in [
-                    "tckrsymb", "symbol", "underlying", "undrlyg",
-                    "underlyingsymbol", "underlyingsymb"
-                ] if k in cols),
-                None
-            )
-            instrument_col = next(
-                (cols[k] for k in [
-                    "fininstrmtp", "fininstrmtyp", "instrument",
-                    "instrumenttype", "instrumenttyp", "insttype"
-                ] if k in cols),
-                None
-            )
-
-            if symbol_col is None or instrument_col is None:
-                errors.append(f"{date_tag}: required symbol/instrument columns not found ({list(frame.columns[:15])})")
-                continue
-
-            instrument = frame[instrument_col].astype(str).str.upper().str.strip()
-
-            # Accept both legacy NSE labels and UDiFF stock-derivative labels.
-            # Crucially, do not include index derivatives or other segments.
-            stock_types = {
-                "OPTSTK", "FUTSTK",
-                "STO", "STF",
-                "STOCK OPTION", "STOCK FUTURE", "STOCK FUTURES"
-            }
-            mask = instrument.isin(stock_types)
-            symbols = (
-                frame.loc[mask, symbol_col]
-                .dropna()
-                .astype(str)
-                .str.strip()
-                .str.upper()
-            )
-            symbols = sorted({
-                s for s in symbols
-                if re.fullmatch(r"[A-Z0-9&-]{2,25}", s)
-            })
-
-            if len(symbols) < 30:
-                sample_types = sorted(instrument.dropna().unique().tolist())[:30]
-                errors.append(f"{date_tag}: only {len(symbols)} stocks parsed; instrument values={sample_types}")
-                continue
-
-            return symbols, f"Official NSE F&O contract file • {file_date.strftime('%d-%b-%Y')}"
-
-        except requests.RequestException as exc:
-            errors.append(f"{date_tag}: {str(exc)[:100]}")
+            if sym_col and type_col:
+                instrument = frame[type_col].astype(str).str.upper().str.strip()
+                # UDiFF stock derivative codes: STF = stock future, STO = stock option.
+                # Legacy codes are included for older MII file revisions.
+                stock_codes = {"STF", "STO", "FUTSTK", "OPTSTK", "STOCK FUTURE", "STOCK FUTURES", "STOCK OPTION"}
+                mask = instrument.isin(stock_codes)
+                symbols = sorted({
+                    x for x in frame.loc[mask, sym_col].dropna().astype(str).str.strip().str.upper()
+                    if re.fullmatch(r"[A-Z0-9&-]{2,25}", x)
+                })
+                if len(symbols) >= 30:
+                    return symbols, f"NSE official MII F&O contract master • {file_date.strftime('%d-%b-%Y')}"
+                errors.append(f"MII {date_tag}: recognised columns {sym_col}/{type_col}, but no stock rows matched; values={sorted(instrument.dropna().unique().tolist())[:20]}")
+            else:
+                errors.append(f"MII {date_tag}: columns not recognised: {list(frame.columns[:20])}")
         except Exception as exc:
-            errors.append(f"{date_tag}: {str(exc)[:150]}")
+            errors.append(f"MII {date_tag}: {str(exc)[:120]}")
 
-    detail = errors[-1] if errors else "No recent NSE contract file was available."
-    return [], f"NSE official F&O file unavailable or format changed. {detail}"
+    # Second official NSE source: UDiFF F&O bhavcopy.
+    # It explicitly identifies stock derivatives as STO (stock options) and STF (stock futures),
+    # and the underlying ticker in TckrSymb.
+    for days_back in range(0, 15):
+        file_date = today - pd.Timedelta(days=days_back)
+        date_tag = file_date.strftime("%Y%m%d")
+        url = f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{date_tag}_F_0000.csv.zip"
+        try:
+            response = session.get(url, timeout=30)
+            if response.status_code == 404:
+                continue
+            response.raise_for_status()
+            if not response.content:
+                continue
+
+            with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+                csv_names = [n for n in archive.namelist() if n.lower().endswith(".csv")]
+                if not csv_names:
+                    errors.append(f"Bhavcopy {date_tag}: ZIP contains no CSV")
+                    continue
+                with archive.open(csv_names[0]) as csv_file:
+                    frame = pd.read_csv(csv_file, low_memory=False)
+
+            cols = normalise_columns(frame)
+            sym_col = get_col(cols, ["tckrsymb", "symbol", "underlying"])
+            type_col = get_col(cols, ["fininstrmtp", "instrumenttype", "instrument"])
+            if not sym_col or not type_col:
+                errors.append(f"Bhavcopy {date_tag}: UDiFF columns not found: {list(frame.columns[:20])}")
+                continue
+
+            instrument = frame[type_col].astype(str).str.upper().str.strip()
+            mask = instrument.isin({"STF", "STO", "FUTSTK", "OPTSTK"})
+            symbols = sorted({
+                x for x in frame.loc[mask, sym_col].dropna().astype(str).str.strip().str.upper()
+                if re.fullmatch(r"[A-Z0-9&-]{2,25}", x)
+            })
+            if len(symbols) >= 30:
+                return symbols, f"NSE official UDiFF F&O bhavcopy • {file_date.strftime('%d-%b-%Y')}"
+
+            errors.append(f"Bhavcopy {date_tag}: parsed {len(symbols)} stock underlyings; instrument values={sorted(instrument.dropna().unique().tolist())[:20]}")
+        except Exception as exc:
+            errors.append(f"Bhavcopy {date_tag}: {str(exc)[:120]}")
+
+    detail = errors[-1] if errors else "No recent NSE contract master or UDiFF bhavcopy was available."
+    return [], f"NSE official F&O sources unavailable or schema changed. {detail}"
 
 @st.cache_data(ttl=900, show_spinner=False)
 def get_prices(symbols):
@@ -235,7 +250,7 @@ with c2:
         st.success("LAST SCAN COMPLETED: " + last_text)
     else:
         st.info("LAST SCAN COMPLETED: Not scanned yet — tap REFRESH SCAN")
-st.caption(f"Loaded {len(symbols)} NSE F&O stock underlyings • {universe_source}")
+st.caption(f"Loaded {len(symbols)} NSE F&O stock underlyings • Source: {universe_source}")
 st.caption("No CSV upload or manual symbol entry is required.")
 
 if "results" not in st.session_state: st.session_state.results=None
