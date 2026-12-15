@@ -518,45 +518,81 @@ else:
     if result.empty:
         st.warning("No qualifying stocks found in this scan.")
     else:
+        st.markdown("""
+        <style>
+        .trade-card {border:1px solid #343943;border-radius:13px;padding:12px;margin:8px 0 14px 0;background:rgba(120,130,145,.055);}
+        .trade-head {display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;}
+        .trade-name {font-size:18px;font-weight:750;letter-spacing:.2px;}
+        .trade-dir {font-size:11px;font-weight:750;padding:5px 9px;border-radius:20px;white-space:nowrap;}
+        .bull {background:rgba(22,163,74,.17);color:#4ade80;}
+        .bear {background:rgba(239,68,68,.17);color:#f87171;}
+        .trade-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
+        .trade-cell {min-width:0;background:rgba(120,130,145,.09);border-radius:8px;padding:8px 9px;}
+        .trade-label {font-size:10px;color:#9ca3af;line-height:1.2;margin-bottom:4px;}
+        .trade-value {font-size:17px;font-weight:650;line-height:1.2;overflow-wrap:anywhere;}
+        .trade-status {margin-top:9px;padding:8px 10px;border-radius:8px;font-size:12px;font-weight:700;}
+        .status-target {background:rgba(22,163,74,.16);color:#4ade80;}
+        .status-stop {background:rgba(239,68,68,.16);color:#f87171;}
+        .status-progress {background:rgba(59,130,246,.16);color:#60a5fa;}
+        .status-wait {background:rgba(148,163,184,.15);color:#cbd5e1;}
+        .trade-subhead {font-size:11px;font-weight:700;margin:10px 0 6px 0;color:#cbd5e1;}
+        .trade-mini {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;}
+        .trade-mini .trade-cell {padding:7px 6px;}
+        .trade-mini .trade-value {font-size:13px;}
+        .trade-foot {font-size:10px;color:#9ca3af;margin-top:7px;line-height:1.35;}
+        @media (max-width:380px) {
+          .trade-card {padding:9px;}
+          .trade-value {font-size:15px;}
+          .trade-mini {grid-template-columns:repeat(2,minmax(0,1fr));}
+        }
+        </style>
+        """, unsafe_allow_html=True)
+
         for i,row in result.iterrows():
-            icon="🟢" if row["Direction"]=="BULLISH" else "🔴"
-            with st.container(border=True):
-                st.markdown(f"### #{i+1} {row['Stock']} {icon} {row['Direction']}")
-                a,b,c,d=st.columns(4)
-                a.metric("Score",f"{row['Score']}/100")
-                reference_label = "Live price" if row["Price basis"] == "Latest completed 5m price" else "Closing price"
-                b.metric(reference_label,f"₹{row['Reference price']:,.2f}")
-                c.metric("Entry",f"₹{row['Entry trigger']:,.2f}")
-                d.metric("10% target",f"₹{row['Underlying target (10%)']:,.2f}")
+            direction = str(row["Direction"])
+            direction_class = "bull" if direction == "BULLISH" else "bear"
+            direction_icon = "🟢" if direction == "BULLISH" else "🔴"
+            status = str(row["Recommendation status"])
+            if status == "TARGET HIT":
+                status_class, status_text = "status-target", "🎯 TARGET HIT"
+            elif status == "STOP-LOSS HIT":
+                status_class, status_text = "status-stop", "🛑 STOP-LOSS HIT"
+            elif status == "ENTRY TRIGGERED — IN PROGRESS":
+                status_class, status_text = "status-progress", "● ENTRY TRIGGERED — IN PROGRESS"
+            else:
+                status_class, status_text = "status-wait", "○ WAITING FOR ENTRY"
 
-                e,f=st.columns(2)
-                e.metric("Stop-loss",f"₹{row['Stop-loss']:,.2f}")
-                f.metric("Entry status",row["Trigger status"])
+            reference_label = "Live price" if row["Price basis"] == "Latest completed 5m price" else "Close"
+            price_5m = "—" if pd.isna(row["5m price"]) else f"₹{row['5m price']:,.2f}"
+            rsi_5m = "—" if pd.isna(row["5m RSI"]) else f"{row['5m RSI']:.1f}"
+            vol_5m = "—" if pd.isna(row["5m volume ratio"]) else f"{row['5m volume ratio']:.2f}x"
 
-                recommendation_status = str(row["Recommendation status"])
-                if recommendation_status == "TARGET HIT":
-                    st.success("🎯 TARGET HIT")
-                elif recommendation_status == "STOP-LOSS HIT":
-                    st.error("🛑 STOP-LOSS HIT")
-                elif recommendation_status == "ENTRY TRIGGERED — IN PROGRESS":
-                    st.info("🔵 ENTRY TRIGGERED — IN PROGRESS")
-                else:
-                    st.warning("⚪ WAITING FOR ENTRY")
-                st.caption(f"Checked: {row['Status checked at']}")
-
-                st.markdown("**5-minute confirmation**")
-                x1,x2,x3,x4=st.columns(4)
-                x1.metric("5m price", "N/A" if pd.isna(row["5m price"]) else f"₹{row['5m price']:,.2f}")
-                x2.metric("5m RSI", "N/A" if pd.isna(row["5m RSI"]) else f"{row['5m RSI']:.1f}")
-                x3.metric("EMA trend", str(row["5m EMA trend"]))
-                x4.metric("Volume", "N/A" if pd.isna(row["5m volume ratio"]) else f"{row['5m volume ratio']:.2f}x")
-                st.caption(f"5m: {row['5m confirmation']} • Candle: {row['5m candle time']}")
-
-                st.caption(
-                    f"RSI {row['RSI']:.1f} • ADX {row['ADX']:.1f} • MACD {row['MACD']} • "
-                    f"Relative strength {row['Relative strength (%)']:+.2f}% • "
-                    f"20D support ₹{row['20D support']:,.2f} • 20D resistance ₹{row['20D resistance']:,.2f}"
-                )
+            st.markdown(f"""
+            <div class="trade-card">
+              <div class="trade-head">
+                <div class="trade-name">#{i+1} {html.escape(str(row['Stock']))} {direction_icon}</div>
+                <div class="trade-dir {direction_class}">{direction}</div>
+              </div>
+              <div class="trade-grid">
+                <div class="trade-cell"><div class="trade-label">TECH SCORE</div><div class="trade-value">{int(row['Score'])}/100</div></div>
+                <div class="trade-cell"><div class="trade-label">{reference_label.upper()}</div><div class="trade-value">₹{row['Reference price']:,.2f}</div></div>
+                <div class="trade-cell"><div class="trade-label">ENTRY</div><div class="trade-value">₹{row['Entry trigger']:,.2f}</div></div>
+                <div class="trade-cell"><div class="trade-label">10% TARGET</div><div class="trade-value">₹{row['Underlying target (10%)']:,.2f}</div></div>
+                <div class="trade-cell"><div class="trade-label">STOP-LOSS</div><div class="trade-value">₹{row['Stop-loss']:,.2f}</div></div>
+                <div class="trade-cell"><div class="trade-label">ENTRY STATUS</div><div class="trade-value">{html.escape(str(row['Trigger status']))}</div></div>
+              </div>
+              <div class="trade-status {status_class}">{status_text}</div>
+              <div class="trade-subhead">5-MIN CONFIRMATION · {html.escape(str(row['5m confirmation']))}</div>
+              <div class="trade-mini">
+                <div class="trade-cell"><div class="trade-label">5M PRICE</div><div class="trade-value">{price_5m}</div></div>
+                <div class="trade-cell"><div class="trade-label">5M RSI</div><div class="trade-value">{rsi_5m}</div></div>
+                <div class="trade-cell"><div class="trade-label">EMA TREND</div><div class="trade-value">{html.escape(str(row['5m EMA trend']))}</div></div>
+                <div class="trade-cell"><div class="trade-label">VOLUME</div><div class="trade-value">{vol_5m}</div></div>
+              </div>
+              <div class="trade-foot">RSI {row['RSI']:.1f} · ADX {row['ADX']:.1f} · MACD {html.escape(str(row['MACD']))} · RS {row['Relative strength (%)']:+.1f}%</div>
+              <div class="trade-foot">Checked {html.escape(str(row['Status checked at']))} · 5m candle {html.escape(str(row['5m candle time']))}</div>
+            </div>
+            """, unsafe_allow_html=True)
     if not result.empty:
         st.download_button("Download Top 3 CSV",result.to_csv(index=False).encode("utf-8"),"132_top3.csv","text/csv")
 
