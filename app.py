@@ -9,46 +9,108 @@ from zoneinfo import ZoneInfo
 st.set_page_config(page_title="1-3-2 Trade Finder", page_icon="📈", layout="wide")
 IST = ZoneInfo("Asia/Kolkata")
 
-# Fallback watchlist; the app first attempts to retrieve NSE's current derivatives contract file.
-FALLBACK = ['RELIANCE', 'HDFCBANK', 'ICICIBANK', 'SBIN', 'AXISBANK', 'KOTAKBANK', 'INDUSINDBK', 'BANKBARODA', 'PNB', 'CANBK', 'IDFCFIRSTB', 'FEDERALBNK', 'AUBANK', 'INFY', 'TCS', 'HCLTECH', 'WIPRO', 'TECHM', 'LTIM', 'MPHASIS', 'TATAMOTORS', 'M&M', 'MARUTI', 'EICHERMOT', 'HEROMOTOCO', 'BAJAJ-AUTO', 'TATASTEEL', 'JSWSTEEL', 'HINDALCO', 'VEDL', 'COALINDIA', 'SAIL', 'ITC', 'HINDUNILVR', 'TATACONSUM', 'BRITANNIA', 'DABUR', 'GODREJCP', 'SUNPHARMA', 'DRREDDY', 'CIPLA', 'DIVISLAB', 'LUPIN', 'AUROPHARMA', 'LT', 'ADANIENT', 'ADANIPORTS', 'NTPC', 'POWERGRID', 'ONGC', 'BPCL', 'IOC', 'GAIL', 'BEL', 'HAL', 'BHEL', 'IRCTC', 'DLF', 'INDHOTEL', 'TRENT', 'PIDILITIND', 'ASIANPAINT', 'ULTRACEMCO', 'GRASIM', 'AMBUJACEM', 'BAJFINANCE', 'BAJAJFINSV', 'SHRIRAMFIN', 'CHOLAFIN', 'JIOFIN', 'DMART', 'NAUKRI', 'PAYTM', 'ZOMATO', 'PERSISTENT', 'POLYCAB', 'DIXON', 'VOLTAS', 'CROMPTON', 'ASHOKLEY', 'BOSCHLTD', 'APOLLOHOSP', 'MAXHEALTH', 'BIOCON', 'ZYDUSLIFE', 'ALKEM', 'ADANIPOWER', 'COCHINSHIP', 'HYUNDAI', 'MOTILALOFS', 'NAM-INDIA', 'VMM']
-
 st.title("📈 1-3-2 Trade Finder")
 st.caption("Top 3 NSE F&O stock setups • Monthly options workflow • Bullish and bearish")
 st.warning("Research scanner only. Targets refer to the underlying share price. Actual monthly CE/PE strikes and premiums require broker-grade option-chain data.")
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=1800, show_spinner=False)
 def load_universe():
-    # Best-effort official NSE contract-file lookup. A labelled fallback is used if NSE blocks access.
-    headers = {"User-Agent":"Mozilla/5.0 Chrome/124 Safari/537.36","Accept":"text/html,*/*","Referer":"https://www.nseindia.com/"}
+    """
+    Download the official NSE daily F&O MII contract file directly from NSE archives.
+    The stock universe is derived only from stock futures/options instrument rows.
+    No hardcoded stock list or third-party fallback is used.
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+        "Accept": "text/csv,application/gzip,application/octet-stream,*/*",
+        "Referer": "https://www.nseindia.com/all-reports-derivatives"
+    }
     session = requests.Session()
     session.headers.update(headers)
-    try:
-        session.get("https://www.nseindia.com/", timeout=12)
-        page = session.get("https://www.nseindia.com/all-reports-derivatives", timeout=20)
-        page.raise_for_status()
-        links = re.findall(r'([^<> ]*NSE_FO_contract_[^<> ]*\.csv\.gz)', page.text, re.I)
-        if not links:
-            raise ValueError("NSE contract file link not found")
-        url = links[0]
-        if url.startswith("//"): url = "https:" + url
-        elif url.startswith("/"): url = "https://www.nseindia.com" + url
-        elif not url.startswith("http"): url = "https://www.nseindia.com/" + url.lstrip("/")
-        response = session.get(url, timeout=30)
-        response.raise_for_status()
-        frame = pd.read_csv(io.BytesIO(response.content), compression="gzip", low_memory=False)
-        cols = {str(c).lower().strip(): c for c in frame.columns}
-        symcol = next((cols[k] for k in ["tckrsymb","symbol","underlying","undrlyg"] if k in cols), None)
-        typcol = next((cols[k] for k in ["fininstrmtp","fininstrmtyp","instrument","instrumenttype"] if k in cols), None)
-        if symcol is None: raise ValueError("NSE symbol column not recognised")
-        values = frame[symcol].dropna().astype(str).str.strip().str.upper()
-        if typcol:
-            mask = frame[typcol].astype(str).str.upper().str.contains("OPTSTK|FUTSTK|STOCK", regex=True)
-            values = values[mask]
-        found = sorted({x for x in values if re.fullmatch(r"[A-Z0-9&-]{2,25}", x)})
-        if len(found) < 30: raise ValueError("NSE contract file returned too few symbols")
-        return found, "NSE contract file"
-    except Exception as exc:
-        return FALLBACK, "Built-in liquid-stock fallback (NSE fetch unavailable: " + str(exc)[:80] + ")"
+
+    today = datetime.now(IST).date()
+    errors = []
+
+    # NSE contract file is dated DDMMYYYY. Try recent calendar dates to skip weekends/holidays
+    # and allow for the latest file not yet being published.
+    for days_back in range(0, 15):
+        file_date = today - pd.Timedelta(days=days_back)
+        date_tag = file_date.strftime("%d%m%Y")
+        url = f"https://nsearchives.nseindia.com/content/fo/NSE_FO_contract_{date_tag}.csv.gz"
+
+        try:
+            response = session.get(url, timeout=25)
+            if response.status_code == 404:
+                continue
+            response.raise_for_status()
+            if not response.content:
+                errors.append(f"{date_tag}: empty response")
+                continue
+
+            try:
+                frame = pd.read_csv(io.BytesIO(response.content), compression="gzip", low_memory=False)
+            except Exception:
+                # Some proxies transparently decompress gzip responses.
+                frame = pd.read_csv(io.BytesIO(response.content), low_memory=False)
+
+            frame.columns = [str(c).strip() for c in frame.columns]
+            cols = {c.lower().replace("_", "").replace(" ", ""): c for c in frame.columns}
+
+            symbol_col = next(
+                (cols[k] for k in [
+                    "tckrsymb", "symbol", "underlying", "undrlyg",
+                    "underlyingsymbol", "underlyingsymb"
+                ] if k in cols),
+                None
+            )
+            instrument_col = next(
+                (cols[k] for k in [
+                    "fininstrmtp", "fininstrmtyp", "instrument",
+                    "instrumenttype", "instrumenttyp", "insttype"
+                ] if k in cols),
+                None
+            )
+
+            if symbol_col is None or instrument_col is None:
+                errors.append(f"{date_tag}: required symbol/instrument columns not found ({list(frame.columns[:15])})")
+                continue
+
+            instrument = frame[instrument_col].astype(str).str.upper().str.strip()
+
+            # Accept both legacy NSE labels and UDiFF stock-derivative labels.
+            # Crucially, do not include index derivatives or other segments.
+            stock_types = {
+                "OPTSTK", "FUTSTK",
+                "STO", "STF",
+                "STOCK OPTION", "STOCK FUTURE", "STOCK FUTURES"
+            }
+            mask = instrument.isin(stock_types)
+            symbols = (
+                frame.loc[mask, symbol_col]
+                .dropna()
+                .astype(str)
+                .str.strip()
+                .str.upper()
+            )
+            symbols = sorted({
+                s for s in symbols
+                if re.fullmatch(r"[A-Z0-9&-]{2,25}", s)
+            })
+
+            if len(symbols) < 30:
+                sample_types = sorted(instrument.dropna().unique().tolist())[:30]
+                errors.append(f"{date_tag}: only {len(symbols)} stocks parsed; instrument values={sample_types}")
+                continue
+
+            return symbols, f"Official NSE F&O contract file • {file_date.strftime('%d-%b-%Y')}"
+
+        except requests.RequestException as exc:
+            errors.append(f"{date_tag}: {str(exc)[:100]}")
+        except Exception as exc:
+            errors.append(f"{date_tag}: {str(exc)[:150]}")
+
+    detail = errors[-1] if errors else "No recent NSE contract file was available."
+    return [], f"NSE official F&O file unavailable or format changed. {detail}"
 
 @st.cache_data(ttl=900, show_spinner=False)
 def get_prices(symbols):
@@ -152,23 +214,45 @@ def analyse(sym,df,nifty):
             "Relative strength (%)":rel*100,"Reason":", ".join(why),
             "Price data date":str(dt.date()),"Qualified":qualified}
 
-with st.spinner("Loading NSE F&O universe automatically..."):
+if "last_scan_ist" not in st.session_state:
+    st.session_state.last_scan_ist = None
+
+with st.spinner("Connecting to NSE official F&O contract file..."):
     symbols, universe_source = load_universe()
 
 c1,c2=st.columns([1,2])
 with c1: refresh=st.button("🔄 REFRESH SCAN",type="primary",use_container_width=True)
 with c2:
-    last=st.session_state.get("last_scan")
-    st.info("Last successful scan: "+(last.strftime("%d-%b-%Y %I:%M:%S %p IST") if last else "Not scanned yet"))
-st.caption(f"Loaded {len(symbols)} symbols • {universe_source}")
+    # Use a string timestamp so it survives Streamlit reruns consistently.
+    last_text = st.session_state.get("last_scan_ist")
+    legacy_last = st.session_state.get("last_scan")
+    if not last_text and legacy_last:
+        try:
+            last_text = legacy_last.strftime("%d-%b-%Y %I:%M:%S %p IST")
+        except Exception:
+            last_text = str(legacy_last)
+    if last_text:
+        st.success("LAST SCAN COMPLETED: " + last_text)
+    else:
+        st.info("LAST SCAN COMPLETED: Not scanned yet — tap REFRESH SCAN")
+st.caption(f"Loaded {len(symbols)} NSE F&O stock underlyings • {universe_source}")
 st.caption("No CSV upload or manual symbol entry is required.")
 
 if "results" not in st.session_state: st.session_state.results=None
 if "scan_stats" not in st.session_state: st.session_state.scan_stats=None
 
+if not symbols:
+    st.error("NSE F&O universe could not be loaded. No stocks will be scanned. Please try again later; the app will not substitute a manual stock list.")
+
 if refresh:
+    load_universe.clear()
+    symbols, universe_source = load_universe()
+    st.caption(f"Universe refreshed from: {universe_source}")
+    if not symbols:
+        st.error("NSE did not provide a valid F&O contract file. Scan cancelled; no fallback symbols are used.")
+        st.stop()
     get_prices.clear(); get_nifty.clear()
-    with st.spinner(f"Scanning {len(symbols)} stocks. Please wait..."):
+    with st.spinner(f"Scanning {len(symbols)} stocks from NSE's F&O universe. Please wait..."):
         prices=get_prices(symbols); nifty=get_nifty(); found=[]
         for sym,frame in prices.items():
             try:
@@ -180,7 +264,9 @@ if refresh:
         if not out.empty: out=out.sort_values("Score",ascending=False).head(3).reset_index(drop=True)
         st.session_state.results=out
         st.session_state.scan_stats={"usable":len(prices),"universe":len(symbols)}
-        st.session_state.last_scan=datetime.now(IST)
+        completed_at = datetime.now(IST)
+        st.session_state.last_scan = completed_at
+        st.session_state.last_scan_ist = completed_at.strftime("%d-%b-%Y %I:%M:%S %p IST")
 
 if st.session_state.results is None:
     st.info("Tap REFRESH SCAN. The app will scan the loaded stock universe automatically.")
