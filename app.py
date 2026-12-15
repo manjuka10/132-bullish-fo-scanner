@@ -1,4 +1,5 @@
 import streamlit as st
+from streamlit_autorefresh import st_autorefresh
 import pandas as pd
 import numpy as np
 import yfinance as yf
@@ -259,10 +260,58 @@ def confirm_with_5m(symbol, direction, entry_trigger, market_open, daily_price_d
         "5m confirmed": confirmed
     }
 
-def is_nse_market_hours(now=None):
-    """Time/day-based NSE session check; exchange holidays are not independently verified."""
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_nse_fo_holidays():
+    """Fetch NSE's official F&O trading holiday calendar. Returns None if unavailable."""
+    url = "https://www.nseindia.com/api/holiday-master?type=trading"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.nseindia.com/"
+    }
+    try:
+        session = requests.Session()
+        session.headers.update(headers)
+        # NSE may require an initial homepage request to establish session cookies.
+        session.get("https://www.nseindia.com/", timeout=10)
+        response = session.get(url, timeout=15)
+        response.raise_for_status()
+        payload = response.json()
+        rows = payload.get("FO", []) if isinstance(payload, dict) else []
+        holidays = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            raw_date = next(
+                (row[k] for k in ("tradingDate", "trading_date", "date", "holidayDate") if row.get(k)),
+                None
+            )
+            if raw_date:
+                parsed = pd.to_datetime(raw_date, dayfirst=True, errors="coerce")
+                if pd.notna(parsed):
+                    holidays.add(parsed.date().isoformat())
+        return holidays if holidays else None
+    except Exception:
+        return None
+
+
+def get_market_session(now=None):
+    """Return MARKET OPEN/CLOSED/HOLIDAY or UNKNOWN when NSE holiday data is unavailable."""
     now = now or datetime.now(IST)
-    return now.weekday() < 5 and (now.hour, now.minute) >= (9, 15) and (now.hour, now.minute) < (15, 30)
+    holidays = get_nse_fo_holidays()
+    if holidays is None:
+        return "SESSION DATA UNAVAILABLE"
+    if now.date().isoformat() in holidays:
+        return "MARKET HOLIDAY"
+    if now.weekday() >= 5:
+        return "MARKET CLOSED"
+    if (now.hour, now.minute) < (9, 15) or (now.hour, now.minute) >= (15, 30):
+        return "MARKET CLOSED"
+    return "MARKET OPEN"
+
+
+def is_nse_market_hours(now=None):
+    return get_market_session(now) == "MARKET OPEN"
 
 
 def recommendation_status(direction, price, entry, target, stop):
@@ -417,11 +466,17 @@ def analyse(sym,df,nifty):
 if "last_scan_ist" not in st.session_state:
     st.session_state.last_scan_ist = None
 
-with st.spinner("Connecting to NSE official F&O contract file..."):
+market_session = get_market_session()
+auto_tick = 0
+if market_session == "MARKET OPEN":
+    auto_tick = st_autorefresh(interval=300000, key="trade_finder_auto_refresh", limit=None)
+
+with st.spinner("Loading NSE F&O universe..."):
     symbols, universe_source = load_universe()
 
 c1,c2=st.columns([1,2])
-with c1: refresh=st.button("🔄 REFRESH SCAN",type="primary",use_container_width=True)
+with c1:
+    manual_refresh = st.button("🔄 REFRESH SCAN",type="primary",use_container_width=True)
 with c2:
     # Use a string timestamp so it survives Streamlit reruns consistently.
     last_text = st.session_state.get("last_scan_ist")
@@ -435,25 +490,73 @@ with c2:
         st.success("LAST SCAN COMPLETED: " + last_text)
     else:
         st.info("LAST SCAN COMPLETED: Not scanned yet — tap REFRESH SCAN")
-session_mode = "MARKET OPEN — intraday reference" if is_nse_market_hours() else "MARKET CLOSED — closing-price reference"
-st.caption(f"{session_mode} • {len(symbols)} F&O stocks")
+session_mode = get_market_session()
+price_mode = "Live 5m price" if session_mode == "MARKET OPEN" else "Closing price"
+st.caption(f"{session_mode} • {price_mode} • {len(symbols)} F&O stocks")
+if session_mode == "MARKET OPEN":
+    st.caption("Published recommendations are monitored every 5 minutes. Tap REFRESH SCAN to search the full F&O universe again.")
+if session_mode == "SESSION DATA UNAVAILABLE":
+    st.caption("NSE holiday calendar unavailable: automatic scanning paused until session data is available.")
+
 
 if "results" not in st.session_state: st.session_state.results=None
 if "scan_stats" not in st.session_state: st.session_state.scan_stats=None
+if "last_auto_tick" not in st.session_state: st.session_state.last_auto_tick = 0
+
+new_auto_tick = market_session == "MARKET OPEN" and auto_tick > st.session_state.last_auto_tick
+auto_refresh = new_auto_tick and st.session_state.results is not None
+if new_auto_tick:
+    st.session_state.last_auto_tick = auto_tick
 
 if not symbols:
     st.error("NSE F&O universe could not be loaded. No stocks will be scanned. Please try again later; the app will not substitute a manual stock list.")
 
-if refresh:
+if auto_refresh:
+    monitored = st.session_state.results.copy()
+    if monitored is not None and not monitored.empty:
+        for idx, candidate in monitored.iterrows():
+            intraday = confirm_with_5m(
+                candidate["Stock"], candidate["Direction"], candidate["Entry trigger"],
+                True, candidate["Price data date"]
+            )
+            candidate.update(intraday)
+            if pd.notna(intraday["5m price"]):
+                ref_price = float(intraday["5m price"])
+                monitored.at[idx, "Reference price"] = ref_price
+                monitored.at[idx, "Price basis"] = "Latest completed 5m price"
+                if candidate["Direction"] == "BULLISH":
+                    monitored.at[idx, "Trigger status"] = "TRIGGER MET" if ref_price >= candidate["Entry trigger"] else "WAIT FOR TRIGGER"
+                else:
+                    monitored.at[idx, "Trigger status"] = "TRIGGER MET" if ref_price <= candidate["Entry trigger"] else "WAIT FOR TRIGGER"
+                monitored.at[idx, "Recommendation status"] = recommendation_status(
+                    candidate["Direction"], ref_price, candidate["Entry trigger"],
+                    candidate["Underlying target (10%)"], candidate["Stop-loss"]
+                )
+            monitored.at[idx, "5m confirmation"] = intraday["5m confirmation"]
+            monitored.at[idx, "5m price"] = intraday["5m price"]
+            monitored.at[idx, "5m RSI"] = intraday["5m RSI"]
+            monitored.at[idx, "5m EMA trend"] = intraday["5m EMA trend"]
+            monitored.at[idx, "5m volume ratio"] = intraday["5m volume ratio"]
+            monitored.at[idx, "5m candle time"] = intraday["5m candle time"]
+            monitored.at[idx, "5m freshness"] = intraday["5m freshness"]
+            monitored.at[idx, "Status checked at"] = datetime.now(IST).strftime("%d-%b-%Y %I:%M %p IST")
+        st.session_state.results = monitored
+        checked_at = datetime.now(IST)
+        st.session_state.last_scan_ist = checked_at.strftime("%d-%b-%Y %I:%M:%S %p IST")
+        st.rerun()
+
+if manual_refresh:
     load_universe.clear()
     symbols, universe_source = load_universe()
-
     if not symbols:
-        st.error("NSE did not provide a valid F&O contract file. Scan cancelled; no fallback symbols are used.")
+        st.error("NSE F&O universe unavailable. Scan cancelled.")
         st.stop()
-    get_prices.clear(); get_nifty.clear(); get_intraday_5m.clear()
-    market_open = is_nse_market_hours()
-    with st.spinner(f"Scanning {len(symbols)} stocks from NSE's F&O universe. Please wait..."):
+    get_prices.clear()
+    get_nifty.clear()
+    get_intraday_5m.clear()
+    market_open = get_market_session() == "MARKET OPEN"
+    scan_label = "Scanning"
+    with st.spinner(f"{scan_label} {len(symbols)} NSE F&O stocks..."):
         prices=get_prices(symbols); nifty=get_nifty(); daily_candidates=[]
         for sym,frame in prices.items():
             try:
