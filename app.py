@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import yfinance as yf
-import requests, re, io, zipfile
+import requests, re, io, zipfile, html
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
