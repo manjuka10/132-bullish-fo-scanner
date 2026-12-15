@@ -10,8 +10,8 @@ st.set_page_config(page_title="1-3-2 Trade Finder", page_icon="📈", layout="wi
 IST = ZoneInfo("Asia/Kolkata")
 
 st.title("📈 1-3-2 Trade Finder")
-st.caption("Top 3 NSE F&O stock setups • Monthly options workflow • Bullish and bearish")
-st.warning("Research scanner only. Daily filters are confirmed with Yahoo Finance 5-minute candles. Yahoo intraday data may be delayed or incomplete. Targets refer to the underlying share price; options-chain and strike selection remain separate.")
+st.caption("Top 3 NSE F&O stock setups • 10% underlying target • Monthly options workflow • Bullish and bearish")
+st.warning("Research scanner only. During NSE market hours, signals use the latest completed Yahoo Finance 5-minute price; after market hours, signals use the latest daily closing price. Yahoo data may be delayed or incomplete. Targets refer to the underlying share price; options-chain and strike selection remain separate.")
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def load_universe():
@@ -200,7 +200,7 @@ def get_intraday_5m(symbol):
     return data if len(data) >= 30 else None
 
 
-def confirm_with_5m(symbol, direction, entry_trigger):
+def confirm_with_5m(symbol, direction, entry_trigger, market_open, daily_price_date):
     data = get_intraday_5m(symbol)
     unavailable = {
         "5m confirmation": "UNAVAILABLE", "5m price": np.nan,
@@ -232,7 +232,8 @@ def confirm_with_5m(symbol, direction, entry_trigger):
         stamp = stamp.tz_localize("UTC")
     stamp_ist = stamp.tz_convert("Asia/Kolkata")
     age_minutes = max(0.0, (pd.Timestamp.now(tz="Asia/Kolkata") - stamp_ist).total_seconds() / 60)
-    fresh = age_minutes <= 20
+    same_daily_session = stamp_ist.date().isoformat() == str(daily_price_date)
+    fresh = (age_minutes <= 20) if market_open else same_daily_session
     candle_text = stamp_ist.strftime("%d-%b %I:%M %p IST")
 
     if direction == "BULLISH":
@@ -258,6 +259,31 @@ def confirm_with_5m(symbol, direction, entry_trigger):
         "5m freshness": "FRESH" if fresh else "STALE",
         "5m confirmed": confirmed
     }
+
+def is_nse_market_hours(now=None):
+    """Time/day-based NSE session check; exchange holidays are not independently verified."""
+    now = now or datetime.now(IST)
+    return now.weekday() < 5 and (now.hour, now.minute) >= (9, 15) and (now.hour, now.minute) < (15, 30)
+
+
+def recommendation_status(direction, price, entry, target, stop):
+    """Compare the selected reference price with the recommendation levels."""
+    if direction == "BULLISH":
+        if price >= target:
+            return "TARGET HIT"
+        if price <= stop:
+            return "STOP-LOSS HIT"
+        if price >= entry:
+            return "ENTRY TRIGGERED — IN PROGRESS"
+        return "WAITING FOR ENTRY"
+    if price <= target:
+        return "TARGET HIT"
+    if price >= stop:
+        return "STOP-LOSS HIT"
+    if price <= entry:
+        return "ENTRY TRIGGERED — IN PROGRESS"
+    return "WAITING FOR ENTRY"
+
 
 def analyse(sym,df,nifty):
     c,o,h,l,v=[df[k].astype(float) for k in ["Close","Open","High","Low","Volume"]]
@@ -343,13 +369,13 @@ def analyse(sym,df,nifty):
     if direction=="BULLISH":
         entry_trigger=resistance_v*1.001
         trigger_met=price>=entry_trigger
-        target=entry_trigger*1.05
+        target=entry_trigger*1.10
         stop=max(0.01,entry_trigger-1.5*atrv)
         breakout_label="Break above"
     else:
         entry_trigger=support_v*0.999
         trigger_met=price<=entry_trigger
-        target=entry_trigger*0.95
+        target=entry_trigger*0.90
         stop=entry_trigger+1.5*atrv
         breakout_label="Break below"
 
@@ -375,7 +401,7 @@ def analyse(sym,df,nifty):
         "Latest close":price,
         "Entry trigger":entry_trigger,
         "Trigger status":"TRIGGER MET" if trigger_met else "WAIT FOR TRIGGER",
-        "Underlying target (5%)":target,
+        "Underlying target (10%)":target,
         "Stop-loss":stop,
         "20D resistance":resistance_v,
         "20D support":support_v,
@@ -410,6 +436,8 @@ with c2:
         st.success("LAST SCAN COMPLETED: " + last_text)
     else:
         st.info("LAST SCAN COMPLETED: Not scanned yet — tap REFRESH SCAN")
+session_mode = "MARKET OPEN — intraday reference" if is_nse_market_hours() else "MARKET CLOSED — closing-price reference"
+st.caption(f"Price mode: {session_mode}")
 st.caption(f"Loaded {len(symbols)} NSE F&O stock underlyings • Source: {universe_source}")
 st.caption("No CSV upload or manual symbol entry is required.")
 
@@ -426,7 +454,8 @@ if refresh:
     if not symbols:
         st.error("NSE did not provide a valid F&O contract file. Scan cancelled; no fallback symbols are used.")
         st.stop()
-    get_prices.clear(); get_nifty.clear()
+    get_prices.clear(); get_nifty.clear(); get_intraday_5m.clear()
+    market_open = is_nse_market_hours()
     with st.spinner(f"Scanning {len(symbols)} stocks from NSE's F&O universe. Please wait..."):
         prices=get_prices(symbols); nifty=get_nifty(); daily_candidates=[]
         for sym,frame in prices.items():
@@ -442,12 +471,29 @@ if refresh:
         intraday_unavailable=0
         for candidate in sorted(daily_candidates, key=lambda x: x["Score"], reverse=True):
             intraday = confirm_with_5m(
-                candidate["Stock"], candidate["Direction"], candidate["Entry trigger"]
+                candidate["Stock"], candidate["Direction"], candidate["Entry trigger"],
+                market_open, candidate["Price data date"]
             )
             intraday_checked += 1
             if intraday["5m confirmation"] == "UNAVAILABLE":
                 intraday_unavailable += 1
             candidate.update(intraday)
+            if market_open and pd.notna(intraday["5m price"]):
+                candidate["Reference price"] = float(intraday["5m price"])
+                candidate["Price basis"] = "Latest completed 5m price"
+            else:
+                candidate["Reference price"] = float(candidate["Latest close"])
+                candidate["Price basis"] = "Latest daily closing price"
+            ref_price = candidate["Reference price"]
+            if candidate["Direction"] == "BULLISH":
+                candidate["Trigger status"] = "TRIGGER MET" if ref_price >= candidate["Entry trigger"] else "WAIT FOR TRIGGER"
+            else:
+                candidate["Trigger status"] = "TRIGGER MET" if ref_price <= candidate["Entry trigger"] else "WAIT FOR TRIGGER"
+            candidate["Recommendation status"] = recommendation_status(
+                candidate["Direction"], ref_price, candidate["Entry trigger"],
+                candidate["Underlying target (10%)"], candidate["Stop-loss"]
+            )
+            candidate["Status checked at"] = datetime.now(IST).strftime("%d-%b-%Y %I:%M %p IST")
             if intraday["5m confirmed"]:
                 confirmed_rows.append(candidate)
 
@@ -473,7 +519,7 @@ else:
     st.subheader("TOP QUALIFYING OPPORTUNITIES")
     result=st.session_state.results
     if result.empty:
-        st.warning("No stocks passed both the daily filters and fresh 5-minute Yahoo confirmation. No trade is better than a weak trade.")
+        st.warning("No stocks passed the daily filters and session-appropriate 5-minute confirmation. No trade is better than a weak trade.")
     else:
         for i,row in result.iterrows():
             icon="🟢" if row["Direction"]=="BULLISH" else "🔴"
@@ -481,12 +527,13 @@ else:
                 st.markdown(f"### #{i+1} {row['Stock']} {icon} {row['Direction']}")
                 a,b,c,d=st.columns(4)
                 a.metric("Technical score",f"{row['Score']}/100")
-                b.metric("Latest close",f"₹{row['Latest close']:,.2f}")
+                b.metric("Reference price",f"₹{row['Reference price']:,.2f}", help=str(row["Price basis"]))
                 c.metric("Entry trigger",f"₹{row['Entry trigger']:,.2f}")
-                d.metric("5% underlying target",f"₹{row['Underlying target (5%)']:,.2f}")
-                e,f=st.columns(2)
+                d.metric("10% underlying target",f"₹{row['Underlying target (10%)']:,.2f}")
+                e,f,g=st.columns(3)
                 e.metric("Stop-loss",f"₹{row['Stop-loss']:,.2f}")
                 f.metric("Entry status",row["Trigger status"])
+                g.metric("Status vs recommendation",str(row["Recommendation status"]))
                 st.caption(f"20D support ₹{row['20D support']:,.2f} • 20D resistance ₹{row['20D resistance']:,.2f}")
                 st.markdown("**5-minute Yahoo Finance confirmation**")
                 x1,x2,x3,x4=st.columns(4)
@@ -497,10 +544,10 @@ else:
                 st.caption(f"5m status: {row['5m confirmation']} • Last completed 5m candle: {row['5m candle time']} • Data: {row['5m freshness']}")
                 st.write("**Why selected:** "+str(row["Reason"]))
                 st.caption(f"RSI {row['RSI']:.1f} • ADX {row['ADX']:.1f} • MACD {row['MACD']} • Relative strength {row['Relative strength (%)']:+.2f}% • Volume ratio {row['Volume ratio']:.2f}x • Price data date {row['Price data date']}")
-                st.info("Price source is Yahoo Finance daily history, not a live broker quote. Treat the entry trigger as a technical level; confirm live price and monthly option liquidity with your broker before trading.")
+                st.info("During market hours, the reference is the latest completed Yahoo Finance 5-minute candle (not a guaranteed real-time broker quote); after market hours, it is the latest daily close. Confirm the quote and monthly option liquidity with your broker before trading.")
     stats=st.session_state.scan_stats or {}
     st.caption(f"Usable daily histories: {stats.get('usable',0)} / {stats.get('universe',0)} • Daily candidates: {stats.get('daily_candidates',0)} • 5m checked: {stats.get('intraday_checked',0)} • 5m unavailable: {stats.get('intraday_unavailable',0)}")
     if not result.empty:
         st.download_button("Download Top 3 CSV",result.to_csv(index=False).encode("utf-8"),"132_top3.csv","text/csv")
 
-st.caption("Daily technical filters are confirmed using the last completed 5-minute Yahoo Finance candle. Yahoo intraday data may be delayed, incomplete or unavailable; stale candles are rejected. Options-chain and strike selection remain separate. Scores are rankings, not probabilities of profit.")
+st.caption("During market hours, confirmation uses the latest completed 5-minute Yahoo Finance candle; after market hours, it uses the latest completed 5-minute candle from the same session as the latest daily close. Yahoo intraday data may be delayed, incomplete or unavailable; stale candles are rejected. Options-chain and strike selection remain separate. Recommendation status compares the selected reference price with entry, 10% target and stop-loss; it updates when you refresh the scan. Scores are rankings, not probabilities of profit.")
