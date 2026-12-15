@@ -282,6 +282,8 @@ if refresh:
         completed_at = datetime.now(IST)
         st.session_state.last_scan = completed_at
         st.session_state.last_scan_ist = completed_at.strftime("%d-%b-%Y %I:%M:%S %p IST")
+        # Re-render the page so the timestamp at the top reflects this completed scan.
+        st.rerun()
 
 if st.session_state.results is None:
     st.info("Tap REFRESH SCAN. The app will scan the loaded stock universe automatically.")
