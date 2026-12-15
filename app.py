@@ -3,7 +3,7 @@ from streamlit_autorefresh import st_autorefresh
 import pandas as pd
 import numpy as np
 import yfinance as yf
-import requests, re, io, zipfile, html
+import requests, re, io, zipfile, html, sqlite3, uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -12,6 +12,90 @@ IST = ZoneInfo("Asia/Kolkata")
 
 st.title("📈 1-3-2 Trade Finder")
 st.caption("NSE F&O • Top 3 bullish and bearish setups • 10% target")
+
+TRADE_DB = "active_trades.db"
+
+
+def get_trade_connection():
+    conn = sqlite3.connect(TRADE_DB, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS active_trades (
+            trade_id TEXT PRIMARY KEY,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            target_price REAL NOT NULL,
+            stop_price REAL NOT NULL,
+            quantity INTEGER NOT NULL,
+            entry_date TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'ACTIVE',
+            last_price REAL,
+            last_checked TEXT,
+            exit_price REAL,
+            exit_date TEXT
+        )
+    """)
+    conn.commit()
+    return conn
+
+
+def add_active_trade(symbol, direction, entry, target, stop, quantity):
+    conn = get_trade_connection()
+    trade_id = uuid.uuid4().hex[:12]
+    conn.execute(
+        """INSERT INTO active_trades
+        (trade_id,symbol,direction,entry_price,target_price,stop_price,quantity,entry_date,status)
+        VALUES (?,?,?,?,?,?,?,?, 'ACTIVE')""",
+        (trade_id, symbol, direction, float(entry), float(target), float(stop),
+         int(quantity), datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"))
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_active_trades():
+    conn = get_trade_connection()
+    rows = conn.execute(
+        "SELECT * FROM active_trades WHERE status IN ('ACTIVE','TARGET HIT','STOP-LOSS HIT') ORDER BY entry_date"
+    ).fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+
+def update_active_trade_price(trade_id, price):
+    conn = get_trade_connection()
+    row = conn.execute("SELECT * FROM active_trades WHERE trade_id=?", (trade_id,)).fetchone()
+    if row:
+        status = "ACTIVE"
+        if row["direction"] == "BULLISH":
+            if price >= row["target_price"]:
+                status = "TARGET HIT"
+            elif price <= row["stop_price"]:
+                status = "STOP-LOSS HIT"
+        else:
+            if price <= row["target_price"]:
+                status = "TARGET HIT"
+            elif price >= row["stop_price"]:
+                status = "STOP-LOSS HIT"
+        conn.execute(
+            "UPDATE active_trades SET last_price=?, last_checked=?, status=? WHERE trade_id=?",
+            (float(price), datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"), status, trade_id)
+        )
+        conn.commit()
+    conn.close()
+
+
+def close_active_trade(trade_id, exit_price):
+    conn = get_trade_connection()
+    conn.execute(
+        """UPDATE active_trades SET status='EXITED', exit_price=?, exit_date=?
+        WHERE trade_id=? AND status='ACTIVE'""",
+        (float(exit_price), datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"), trade_id)
+    )
+    conn.commit()
+    conn.close()
+
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def load_universe():
@@ -613,6 +697,49 @@ if manual_refresh:
         # Re-render the page so the timestamp at the top reflects this completed scan.
         st.rerun()
 
+st.subheader("MY ACTIVE TRADES")
+active_trades = get_active_trades()
+if not active_trades:
+    st.caption("No active trades yet. Add a trade from any stock recommendation below.")
+else:
+    for trade in active_trades:
+        live_data = confirm_with_5m(
+            trade["symbol"], trade["direction"], trade["entry_price"],
+            get_market_session() == "MARKET OPEN", datetime.now(IST).date().isoformat()
+        )
+        if get_market_session() == "MARKET OPEN" and pd.notna(live_data.get("5m price")):
+            monitor_price = float(live_data["5m price"])
+        else:
+            daily = get_prices([trade["symbol"]]).get(trade["symbol"])
+            monitor_price = float(daily["Close"].dropna().iloc[-1]) if daily is not None and not daily.empty else None
+        if monitor_price is not None:
+            update_active_trade_price(trade["trade_id"], monitor_price)
+        stt = "ACTIVE"
+        conn = get_trade_connection()
+        rec = conn.execute("SELECT * FROM active_trades WHERE trade_id=?", (trade["trade_id"],)).fetchone()
+        conn.close()
+        if rec:
+            stt = rec["status"]
+            pnl = ((monitor_price - trade["entry_price"]) * trade["quantity"]
+                   if trade["direction"] == "BULLISH" else
+                   (trade["entry_price"] - monitor_price) * trade["quantity"]) if monitor_price is not None else None
+            with st.container(border=True):
+                top1,top2,top3=st.columns([2,1,1])
+                top1.markdown(f"**{trade['symbol']} · {trade['direction']}**")
+                top2.metric("LTP", "—" if monitor_price is None else f"₹{monitor_price:,.2f}")
+                top3.metric("P&L (approx.)", "—" if pnl is None else f"₹{pnl:,.2f}")
+                st.caption(f"Entry ₹{trade['entry_price']:,.2f} · Target ₹{trade['target_price']:,.2f} · SL ₹{trade['stop_price']:,.2f} · Qty {trade['quantity']} · {stt}")
+                if stt == "TARGET HIT":
+                    st.success("TARGET HIT")
+                elif stt == "STOP-LOSS HIT":
+                    st.error("STOP-LOSS HIT")
+                if stt == "ACTIVE":
+                    with st.form(f"exit_{trade['trade_id']}"):
+                        exit_price = st.number_input("Exit price", min_value=0.01, value=float(monitor_price or trade["entry_price"]), step=0.05, key=f"exitprice_{trade['trade_id']}")
+                        if st.form_submit_button("Mark as exited"):
+                            close_active_trade(trade["trade_id"], exit_price)
+                            st.rerun()
+
 if st.session_state.results is None:
     st.info("Tap REFRESH SCAN to find qualifying stocks.")
 else:
@@ -696,6 +823,27 @@ else:
               <div class="trade-foot">Checked {html.escape(str(row['Status checked at']))} · 5m candle {html.escape(str(row['5m candle time']))}</div>
             </div>
             """, unsafe_allow_html=True)
+
+            add_key = f"add_trade_{row['Stock']}"
+            if st.button(f"＋ ADD {row['Stock']} TO ACTIVE TRADES", key=add_key, use_container_width=True):
+                st.session_state[f"show_trade_form_{row['Stock']}"] = True
+            if st.session_state.get(f"show_trade_form_{row['Stock']}", False):
+                with st.form(f"trade_form_{row['Stock']}"):
+                    st.markdown(f"**Confirm actual {row['Stock']} execution details**")
+                    actual_entry = st.number_input("Your executed entry price (₹)", min_value=0.01, value=float(row["Reference price"]), step=0.05)
+                    actual_qty = st.number_input("Quantity", min_value=1, value=1, step=1)
+                    actual_target = st.number_input("Target price (₹)", min_value=0.01, value=float(row["Underlying target (10%)"]), step=0.05)
+                    actual_stop = st.number_input("Stop-loss price (₹)", min_value=0.01, value=float(row["Stop-loss"]), step=0.05)
+                    save_col,cancel_col=st.columns(2)
+                    save_trade = save_col.form_submit_button("SAVE TRADE", use_container_width=True)
+                    cancel_trade = cancel_col.form_submit_button("CANCEL", use_container_width=True)
+                    if save_trade:
+                        add_active_trade(str(row["Stock"]), str(row["Direction"]), actual_entry, actual_target, actual_stop, int(actual_qty))
+                        st.session_state[f"show_trade_form_{row['Stock']}"] = False
+                        st.rerun()
+                    if cancel_trade:
+                        st.session_state[f"show_trade_form_{row['Stock']}"] = False
+                        st.rerun()
     if not result.empty:
         st.download_button("Download Top 3 CSV",result.to_csv(index=False).encode("utf-8"),"132_top3.csv","text/csv")
 
