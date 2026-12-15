@@ -11,7 +11,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 st.title("📈 1-3-2 Trade Finder")
 st.caption("Top 3 NSE F&O stock setups • Monthly options workflow • Bullish and bearish")
-st.warning("Research scanner only. Targets refer to the underlying share price. Actual monthly CE/PE strikes and premiums require broker-grade option-chain data.")
+st.warning("Research scanner only. Daily filters are confirmed with Yahoo Finance 5-minute candles. Yahoo intraday data may be delayed or incomplete. Targets refer to the underlying share price; options-chain and strike selection remain separate.")
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def load_universe():
@@ -179,55 +179,215 @@ def adx_di(df,n=14):
     dx=100*(p-m).abs()/(p+m).replace(0,np.nan)
     return dx.ewm(alpha=1/n,adjust=False).mean(),p,m
 
+
+@st.cache_data(ttl=60, show_spinner=False)
+def get_intraday_5m(symbol):
+    """Fetch recent 5-minute Yahoo candles for one NSE ticker."""
+    data = yf.download(
+        symbol + ".NS", period="5d", interval="5m", auto_adjust=True,
+        progress=False, threads=False, prepost=False
+    )
+    if data is None or data.empty:
+        return None
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = data.columns.get_level_values(0)
+    required = ["Open", "High", "Low", "Close", "Volume"]
+    if not all(c in data.columns for c in required):
+        return None
+    data = data[required].dropna().copy()
+    # Ignore the currently-forming candle.
+    data = data.iloc[:-1]
+    return data if len(data) >= 30 else None
+
+
+def confirm_with_5m(symbol, direction, entry_trigger):
+    data = get_intraday_5m(symbol)
+    unavailable = {
+        "5m confirmation": "UNAVAILABLE", "5m price": np.nan,
+        "5m RSI": np.nan, "5m EMA trend": "Unavailable",
+        "5m volume ratio": np.nan, "5m candle time": "Unavailable",
+        "5m freshness": "No intraday data", "5m confirmed": False
+    }
+    if data is None or data.empty:
+        return unavailable
+
+    close = data["Close"].astype(float)
+    volume = data["Volume"].astype(float)
+    e9, e20 = ema(close, 9), ema(close, 20)
+    rsi5 = rsi(close, 14)
+    macd_line = ema(close, 12) - ema(close, 26)
+    macd_signal = ema(macd_line, 9)
+    avg_volume = volume.rolling(20).mean()
+
+    price = float(close.iloc[-1])
+    rsi_value = float(rsi5.iloc[-1]) if pd.notna(rsi5.iloc[-1]) else np.nan
+    ema9_value, ema20_value = float(e9.iloc[-1]), float(e20.iloc[-1])
+    volume_avg = float(avg_volume.iloc[-1]) if pd.notna(avg_volume.iloc[-1]) else 0.0
+    volume_ratio = float(volume.iloc[-1] / volume_avg) if volume_avg > 0 else 0.0
+    macd_ok_bull = float(macd_line.iloc[-1]) > float(macd_signal.iloc[-1])
+    macd_ok_bear = float(macd_line.iloc[-1]) < float(macd_signal.iloc[-1])
+
+    stamp = pd.Timestamp(data.index[-1])
+    if stamp.tzinfo is None:
+        stamp = stamp.tz_localize("UTC")
+    stamp_ist = stamp.tz_convert("Asia/Kolkata")
+    age_minutes = max(0.0, (pd.Timestamp.now(tz="Asia/Kolkata") - stamp_ist).total_seconds() / 60)
+    fresh = age_minutes <= 20
+    candle_text = stamp_ist.strftime("%d-%b %I:%M %p IST")
+
+    if direction == "BULLISH":
+        price_ok = price > entry_trigger
+        trend_ok = price > ema9_value > ema20_value
+        momentum_ok = pd.notna(rsi_value) and rsi_value >= 52 and macd_ok_bull
+    else:
+        price_ok = price < entry_trigger
+        trend_ok = price < ema9_value < ema20_value
+        momentum_ok = pd.notna(rsi_value) and rsi_value <= 48 and macd_ok_bear
+
+    volume_ok = volume_ratio >= 1.0
+    confirmed = bool(price_ok and trend_ok and momentum_ok and volume_ok and fresh)
+    status = "CONFIRMED" if confirmed else ("STALE DATA — WAIT" if not fresh else "NOT CONFIRMED")
+
+    return {
+        "5m confirmation": status,
+        "5m price": price,
+        "5m RSI": rsi_value,
+        "5m EMA trend": "Aligned" if trend_ok else "Not aligned",
+        "5m volume ratio": volume_ratio,
+        "5m candle time": candle_text,
+        "5m freshness": "FRESH" if fresh else "STALE",
+        "5m confirmed": confirmed
+    }
+
 def analyse(sym,df,nifty):
     c,o,h,l,v=[df[k].astype(float) for k in ["Close","Open","High","Low","Volume"]]
     e20,e50,e200=ema(c,20),ema(c,50),ema(c,200)
-    rv,av=rsi(c),atr(df); ax,pdi,mdi=adx_di(df)
-    va=v.rolling(20).mean(); h20=h.shift(1).rolling(20).max(); l20=l.shift(1).rolling(20).min()
-    z=pd.concat([c,e20,e50,e200,rv,av,ax,pdi,mdi,va,h20,l20],axis=1).dropna()
-    if len(z)<2: return None
-    dt=z.index[-1]; row=z.iloc[-1]; price=float(row.iloc[0])
-    wk=df.resample("W-FRI").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna()
-    wc=wk["Close"]; wb=wr=False
+    rv,av=rsi(c),atr(df)
+    ax,pdi,mdi=adx_di(df)
+
+    # MACD (12, 26, 9)
+    macd_line=ema(c,12)-ema(c,26)
+    macd_signal=ema(macd_line,9)
+    macd_hist=macd_line-macd_signal
+
+    # Prior completed 20-session range; exclude today's candle to avoid look-ahead.
+    vol_avg=v.rolling(20).mean()
+    resistance=h.shift(1).rolling(20).max()
+    support=l.shift(1).rolling(20).min()
+
+    z=pd.concat(
+        [c,e20,e50,e200,rv,av,ax,pdi,mdi,vol_avg,resistance,support,
+         macd_line,macd_signal,macd_hist],
+        axis=1
+    ).dropna()
+    if len(z)<2:
+        return None
+
+    dt=z.index[-1]
+    row=z.iloc[-1]
+    price=float(row.iloc[0])
+
+    # Weekly trend uses the last fully completed weekly candle.
+    wk=df.resample("W-FRI").agg(
+        {"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}
+    ).dropna()
+    wc=wk["Close"]
+    wb=wr=False
     if len(wc)>=55:
         w20,w50=ema(wc,20),ema(wc,50)
         wb=bool(wc.iloc[-2]>w20.iloc[-2]>w50.iloc[-2])
         wr=bool(wc.iloc[-2]<w20.iloc[-2]<w50.iloc[-2])
+
     rel=0.0
     if nifty is not None and len(nifty)>=21 and len(c)>=21:
         rel=float((c.iloc[-1]/c.iloc[-21]-1)-(nifty.iloc[-1]/nifty.iloc[-21]-1))
+
     e20v,e50v,e200v=map(float,[row.iloc[1],row.iloc[2],row.iloc[3]])
-    rsiv,atrv,adxv,p,m=map(float,[row.iloc[4],row.iloc[5],row.iloc[6],row.iloc[7],row.iloc[8]])
-    vr=float(v.loc[dt]/row.iloc[9]) if row.iloc[9] else 0
-    ph,pl=float(row.iloc[10]),float(row.iloc[11])
-    bull=(15 if price>e20v>e50v else 7 if price>e20v else 0)+(10 if e50v>e200v else 0)
-    bear=(15 if price<e20v<e50v else 7 if price<e20v else 0)+(10 if e50v<e200v else 0)
-    bull+=15 if adxv>=20 and p>m else 0; bear+=15 if adxv>=20 and m>p else 0
-    bull+=10 if 52<=rsiv<=72 else 5 if 50<rsiv<52 else 0
-    bear+=10 if 28<=rsiv<=48 else 5 if 48<=rsiv<50 else 0
-    bull+=15 if rel>0.02 else 7 if rel>0 else 0
-    bear+=15 if rel<-0.02 else 7 if rel<0 else 0
-    bull+=10 if price>ph else 5 if price>float(o.loc[dt]) and price>e20v else 0
-    bear+=10 if price<pl else 5 if price<float(o.loc[dt]) and price<e20v else 0
-    bull+=10 if vr>=1.5 and price>float(o.loc[dt]) else 5 if vr>=1.1 and price>float(o.loc[dt]) else 0
-    bear+=10 if vr>=1.5 and price<float(o.loc[dt]) else 5 if vr>=1.1 and price<float(o.loc[dt]) else 0
-    bull+=15 if wb else 0; bear+=15 if wr else 0
-    direction="BULLISH" if bull>=bear else "BEARISH"; score=int(max(bull,bear))
+    rsiv,atrv,adxv,pdi_v,mdi_v=map(float,[row.iloc[4],row.iloc[5],row.iloc[6],row.iloc[7],row.iloc[8]])
+    volratio=float(v.loc[dt]/row.iloc[9]) if row.iloc[9] else 0.0
+    resistance_v,support_v=map(float,[row.iloc[10],row.iloc[11]])
+    macd_v,macd_sig,macd_h=map(float,[row.iloc[12],row.iloc[13],row.iloc[14]])
+
+    macd_bull=macd_v>macd_sig and macd_h>0
+    macd_bear=macd_v<macd_sig and macd_h<0
+
+    # Score is a ranking heuristic, not a probability of profit.
+    bull=0
+    bear=0
+    bull += 20 if price>e20v>e50v and e50v>e200v else 12 if price>e20v>e50v else 0
+    bear += 20 if price<e20v<e50v and e50v<e200v else 12 if price<e20v<e50v else 0
+    bull += 15 if wb else 0
+    bear += 15 if wr else 0
+    bull += 15 if adxv>=20 and pdi_v>mdi_v else 8 if pdi_v>mdi_v else 0
+    bear += 15 if adxv>=20 and mdi_v>pdi_v else 8 if mdi_v>pdi_v else 0
+    bull += 10 if 52<=rsiv<=70 else 5 if 50<rsiv<52 else 0
+    bear += 10 if 30<=rsiv<=48 else 5 if 48<rsiv<50 else 0
+    bull += 10 if macd_bull else 0
+    bear += 10 if macd_bear else 0
+    bull += 10 if rel>0.02 else 5 if rel>0 else 0
+    bear += 10 if rel<-0.02 else 5 if rel<0 else 0
+    bull += 5 if price>resistance_v else 0
+    bear += 5 if price<support_v else 0
+    bull += 5 if volratio>=1.2 and price>float(o.loc[dt]) else 0
+    bear += 5 if volratio>=1.2 and price<float(o.loc[dt]) else 0
+
+    direction="BULLISH" if bull>=bear else "BEARISH"
+    score=int(max(bull,bear))
     weekly_ok=wb if direction=="BULLISH" else wr
-    di_ok=p>m if direction=="BULLISH" else m>p
-    extension=abs(price-e20v)/e20v*100
-    qualified=score>=75 and weekly_ok and di_ok and adxv>=18 and extension<=8
-    target=price*1.05 if direction=="BULLISH" else price*0.95
-    stop=max(.01,price-1.5*atrv) if direction=="BULLISH" else price+1.5*atrv
-    why=[]
-    if weekly_ok: why.append("weekly trend aligned")
-    if di_ok and adxv>=18: why.append("ADX/directional movement confirms")
-    if (direction=="BULLISH" and rel>0) or (direction=="BEARISH" and rel<0): why.append("relative strength confirms")
-    if vr>=1.1: why.append("volume above 20-day average")
-    return {"Stock":sym,"Direction":direction,"Score":score,"Entry reference":price,
-            "Underlying target":target,"Stop-loss":stop,"RSI":rsiv,"ADX":adxv,
-            "Relative strength (%)":rel*100,"Reason":", ".join(why),
-            "Price data date":str(dt.date()),"Qualified":qualified}
+    di_ok=pdi_v>mdi_v if direction=="BULLISH" else mdi_v>pdi_v
+    macd_ok=macd_bull if direction=="BULLISH" else macd_bear
+    extension=abs(price-e20v)/e20v*100 if e20v else 999
+
+    # Entry trigger is the prior 20-session breakout/breakdown level.
+    # A candidate is not an actionable entry until price confirms beyond this level.
+    if direction=="BULLISH":
+        entry_trigger=resistance_v*1.001
+        trigger_met=price>=entry_trigger
+        target=entry_trigger*1.05
+        stop=max(0.01,entry_trigger-1.5*atrv)
+        breakout_label="Break above"
+    else:
+        entry_trigger=support_v*0.999
+        trigger_met=price<=entry_trigger
+        target=entry_trigger*0.95
+        stop=entry_trigger+1.5*atrv
+        breakout_label="Break below"
+
+    qualified=(
+        score>=70 and weekly_ok and di_ok and macd_ok
+        and adxv>=18 and extension<=8
+    )
+
+    reasons=[]
+    if weekly_ok: reasons.append("weekly trend aligned")
+    if di_ok and adxv>=18: reasons.append("ADX and directional movement confirm")
+    if macd_ok: reasons.append("MACD momentum confirms")
+    if (direction=="BULLISH" and rel>0) or (direction=="BEARISH" and rel<0):
+        reasons.append("relative strength confirms")
+    if volratio>=1.2: reasons.append("volume above 20-day average")
+    if (direction=="BULLISH" and price>resistance_v) or (direction=="BEARISH" and price<support_v):
+        reasons.append("20-day breakout/breakdown confirmed")
+
+    return {
+        "Stock":sym,
+        "Direction":direction,
+        "Score":score,
+        "Latest close":price,
+        "Entry trigger":entry_trigger,
+        "Trigger status":"TRIGGER MET" if trigger_met else "WAIT FOR TRIGGER",
+        "Underlying target (5%)":target,
+        "Stop-loss":stop,
+        "20D resistance":resistance_v,
+        "20D support":support_v,
+        "RSI":rsiv,
+        "ADX":adxv,
+        "MACD":"Bullish" if macd_bull else "Bearish" if macd_bear else "Neutral",
+        "Relative strength (%)":rel*100,
+        "Volume ratio":volratio,
+        "Reason":", ".join(reasons) if reasons else "Trend/momentum conditions",
+        "Price data date":str(dt.date()),
+        "Qualified":qualified
+    }
 
 if "last_scan_ist" not in st.session_state:
     st.session_state.last_scan_ist = None
@@ -268,17 +428,39 @@ if refresh:
         st.stop()
     get_prices.clear(); get_nifty.clear()
     with st.spinner(f"Scanning {len(symbols)} stocks from NSE's F&O universe. Please wait..."):
-        prices=get_prices(symbols); nifty=get_nifty(); found=[]
+        prices=get_prices(symbols); nifty=get_nifty(); daily_candidates=[]
         for sym,frame in prices.items():
             try:
                 item=analyse(sym,frame,nifty)
-                if item and item["Qualified"]: found.append(item)
+                if item and item["Qualified"]:
+                    daily_candidates.append(item)
             except Exception:
-                pass
-        out=pd.DataFrame(found)
-        if not out.empty: out=out.sort_values("Score",ascending=False).head(3).reset_index(drop=True)
+                continue
+
+        confirmed_rows=[]
+        intraday_checked=0
+        intraday_unavailable=0
+        for candidate in sorted(daily_candidates, key=lambda x: x["Score"], reverse=True):
+            intraday = confirm_with_5m(
+                candidate["Stock"], candidate["Direction"], candidate["Entry trigger"]
+            )
+            intraday_checked += 1
+            if intraday["5m confirmation"] == "UNAVAILABLE":
+                intraday_unavailable += 1
+            candidate.update(intraday)
+            if intraday["5m confirmed"]:
+                confirmed_rows.append(candidate)
+
+        out=pd.DataFrame(confirmed_rows)
+        if not out.empty:
+            out=out.sort_values("Score",ascending=False).head(3).reset_index(drop=True)
         st.session_state.results=out
-        st.session_state.scan_stats={"usable":len(prices),"universe":len(symbols)}
+        st.session_state.scan_stats={
+            "usable":len(prices), "universe":len(symbols),
+            "daily_candidates":len(daily_candidates),
+            "intraday_checked":intraday_checked,
+            "intraday_unavailable":intraday_unavailable
+        }
         completed_at = datetime.now(IST)
         st.session_state.last_scan = completed_at
         st.session_state.last_scan_ist = completed_at.strftime("%d-%b-%Y %I:%M:%S %p IST")
@@ -291,23 +473,34 @@ else:
     st.subheader("TOP QUALIFYING OPPORTUNITIES")
     result=st.session_state.results
     if result.empty:
-        st.warning("No stocks passed the strict filters. No trade is better than a weak trade.")
+        st.warning("No stocks passed both the daily filters and fresh 5-minute Yahoo confirmation. No trade is better than a weak trade.")
     else:
         for i,row in result.iterrows():
             icon="🟢" if row["Direction"]=="BULLISH" else "🔴"
             with st.container(border=True):
                 st.markdown(f"### #{i+1} {row['Stock']} {icon} {row['Direction']}")
                 a,b,c,d=st.columns(4)
-                a.metric("Score",f"{row['Score']}/100")
-                b.metric("Entry reference",f"₹{row['Entry reference']:,.2f}")
-                c.metric("Underlying target",f"₹{row['Underlying target']:,.2f}")
-                d.metric("Stop-loss",f"₹{row['Stop-loss']:,.2f}")
+                a.metric("Technical score",f"{row['Score']}/100")
+                b.metric("Latest close",f"₹{row['Latest close']:,.2f}")
+                c.metric("Entry trigger",f"₹{row['Entry trigger']:,.2f}")
+                d.metric("5% underlying target",f"₹{row['Underlying target (5%)']:,.2f}")
+                e,f=st.columns(2)
+                e.metric("Stop-loss",f"₹{row['Stop-loss']:,.2f}")
+                f.metric("Entry status",row["Trigger status"])
+                st.caption(f"20D support ₹{row['20D support']:,.2f} • 20D resistance ₹{row['20D resistance']:,.2f}")
+                st.markdown("**5-minute Yahoo Finance confirmation**")
+                x1,x2,x3,x4=st.columns(4)
+                x1.metric("5m price", "N/A" if pd.isna(row["5m price"]) else f"₹{row['5m price']:,.2f}")
+                x2.metric("5m RSI", "N/A" if pd.isna(row["5m RSI"]) else f"{row['5m RSI']:.1f}")
+                x3.metric("5m EMA trend", str(row["5m EMA trend"]))
+                x4.metric("5m volume ratio", "N/A" if pd.isna(row["5m volume ratio"]) else f"{row['5m volume ratio']:.2f}x")
+                st.caption(f"5m status: {row['5m confirmation']} • Last completed 5m candle: {row['5m candle time']} • Data: {row['5m freshness']}")
                 st.write("**Why selected:** "+str(row["Reason"]))
-                st.caption(f"RSI {row['RSI']:.1f} • ADX {row['ADX']:.1f} • Relative strength {row['Relative strength (%)']:+.2f}% • Price data date {row['Price data date']}")
-                st.info("Entry is the latest daily close reference, not a live order price. Confirm current price and entry trigger with your broker.")
+                st.caption(f"RSI {row['RSI']:.1f} • ADX {row['ADX']:.1f} • MACD {row['MACD']} • Relative strength {row['Relative strength (%)']:+.2f}% • Volume ratio {row['Volume ratio']:.2f}x • Price data date {row['Price data date']}")
+                st.info("Price source is Yahoo Finance daily history, not a live broker quote. Treat the entry trigger as a technical level; confirm live price and monthly option liquidity with your broker before trading.")
     stats=st.session_state.scan_stats or {}
-    st.caption(f"Usable price histories: {stats.get('usable',0)} / {stats.get('universe',0)}")
+    st.caption(f"Usable daily histories: {stats.get('usable',0)} / {stats.get('universe',0)} • Daily candidates: {stats.get('daily_candidates',0)} • 5m checked: {stats.get('intraday_checked',0)} • 5m unavailable: {stats.get('intraday_unavailable',0)}")
     if not result.empty:
         st.download_button("Download Top 3 CSV",result.to_csv(index=False).encode("utf-8"),"132_top3.csv","text/csv")
 
-st.caption("This version ranks underlying stock setups. Live monthly CE/PE strike and premium selection still needs a broker options-chain API. Scores are rankings, not probabilities of profit.")
+st.caption("Daily technical filters are confirmed using the last completed 5-minute Yahoo Finance candle. Yahoo intraday data may be delayed, incomplete or unavailable; stale candles are rejected. Options-chain and strike selection remain separate. Scores are rankings, not probabilities of profit.")
