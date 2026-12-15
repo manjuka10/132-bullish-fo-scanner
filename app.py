@@ -2,6 +2,8 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import yfinance as yf
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 st.set_page_config(
     page_title="1-3-2 Stock Options Scanner",
@@ -9,37 +11,39 @@ st.set_page_config(
     layout="wide"
 )
 
-st.title("📈 1-3-2 Stock Options Scanner")
-st.caption("Top 3 NSE F&O opportunities • Monthly expiry • Bullish and bearish setups")
+TZ = ZoneInfo("Asia/Kolkata")
 
-st.warning(
-    "Research prototype only. Yahoo Finance data is unofficial and may be delayed or incomplete. "
-    "The scanner identifies stock-price setups; it does not yet calculate live option strikes or premiums. "
-    "Verify prices and option-chain liquidity with your broker before taking any trade."
-)
+st.title("📈 1-3-2 Stock Options Scanner")
+st.caption("Top 3 NSE F&O stock opportunities • Monthly expiry • Bullish and bearish")
+
+# Keep the latest completed scan visible after Streamlit reruns.
+if "scan_results" not in st.session_state:
+    st.session_state.scan_results = None
+if "last_updated" not in st.session_state:
+    st.session_state.last_updated = None
+if "scan_errors" not in st.session_state:
+    st.session_state.scan_errors = []
 
 with st.sidebar:
     st.header("Scan settings")
-    universe_mode = st.radio(
-        "Stock universe",
-        ["Upload F&O symbols CSV", "Enter symbols"]
-    )
+    universe_mode = st.radio("Stock universe", ["Upload F&O symbols CSV", "Enter symbols"])
 
     symbols = []
     if universe_mode == "Upload F&O symbols CSV":
-        uploaded = st.file_uploader("CSV file with a Symbol column", type=["csv"])
+        uploaded = st.file_uploader("CSV with a Symbol column", type=["csv"])
         if uploaded is not None:
-            universe = pd.read_csv(uploaded)
-            symbol_col = next(
-                (c for c in universe.columns if c.lower() in ["symbol", "ticker", "stock"]),
-                None
-            )
-            if symbol_col:
-                symbols = (
-                    universe[symbol_col].dropna().astype(str).str.strip().str.upper().tolist()
+            try:
+                universe = pd.read_csv(uploaded)
+                symbol_col = next(
+                    (c for c in universe.columns if c.lower() in ["symbol", "ticker", "stock"]),
+                    None
                 )
-            else:
-                st.error("CSV must contain a Symbol, Ticker or Stock column.")
+                if symbol_col:
+                    symbols = universe[symbol_col].dropna().astype(str).str.strip().str.upper().tolist()
+                else:
+                    st.error("CSV must contain a Symbol, Ticker or Stock column.")
+            except Exception as exc:
+                st.error(f"Could not read CSV: {exc}")
     else:
         raw = st.text_area(
             "NSE symbols separated by commas",
@@ -47,21 +51,27 @@ with st.sidebar:
         )
         symbols = [s.strip().upper() for s in raw.split(",") if s.strip()]
 
-    lookback = st.selectbox("Historical data", ["1y", "2y", "5y"], index=1)
+    lookback = st.selectbox("Historical data", ["2y", "5y", "1y"], index=0)
     minimum_score = st.slider("Minimum technical score", 50, 95, 75)
     target_pct = st.slider("Minimum stock-price target (%)", 5.0, 10.0, 5.0, 0.5)
     stop_atr = st.slider("Stop-loss distance (ATR multiple)", 1.0, 3.0, 1.5, 0.1)
-    scan_button = st.button("Scan Top 3", type="primary", use_container_width=True)
 
-st.subheader("What this app does")
-st.markdown(
-    """
-    - Scans the NSE symbols you provide.
-    - Checks weekly and daily trend alignment.
-    - Scores bullish and bearish technical setups.
-    - Shows up to three qualifying stocks with entry reference, target and stop-loss.
-    - Does not force trades when the market does not offer enough strong setups.
-    """
+st.markdown("### Market scan")
+left, right = st.columns([1, 2])
+with left:
+    refresh_clicked = st.button("🔄 Refresh scan now", type="primary", use_container_width=True)
+with right:
+    if st.session_state.last_updated:
+        st.success(
+            "Last updated: " +
+            st.session_state.last_updated.strftime("%d %b %Y, %I:%M:%S %p IST")
+        )
+    else:
+        st.info("Last updated: Not scanned yet")
+
+st.caption(
+    "Choose or upload your NSE F&O universe in the sidebar, then tap Refresh scan now. "
+    "The results remain visible until the next refresh."
 )
 
 def get_series(df, name):
@@ -85,341 +95,250 @@ def atr(df, period=14):
     low = get_series(df, "Low")
     close = get_series(df, "Close")
     previous_close = close.shift(1)
-    true_range = pd.concat(
-        [
-            high - low,
-            (high - previous_close).abs(),
-            (low - previous_close).abs()
-        ],
+    tr = pd.concat(
+        [high - low, (high - previous_close).abs(), (low - previous_close).abs()],
         axis=1
     ).max(axis=1)
-    return true_range.ewm(alpha=1 / period, adjust=False).mean()
+    return tr.ewm(alpha=1 / period, adjust=False).mean()
 
 def adx_di(df, period=14):
     high = get_series(df, "High")
     low = get_series(df, "Low")
-    upward = high.diff()
-    downward = -low.diff()
-
-    plus_dm = pd.Series(
-        np.where((upward > downward) & (upward > 0), upward, 0.0),
-        index=df.index
-    )
-    minus_dm = pd.Series(
-        np.where((downward > upward) & (downward > 0), downward, 0.0),
-        index=df.index
-    )
-
-    average_tr = atr(df, period).replace(0, np.nan)
-    plus_di = 100 * plus_dm.ewm(alpha=1 / period, adjust=False).mean() / average_tr
-    minus_di = 100 * minus_dm.ewm(alpha=1 / period, adjust=False).mean() / average_tr
+    up = high.diff()
+    down = -low.diff()
+    plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=df.index)
+    minus_dm = pd.Series(np.where((down > up) & (down > 0), down, 0.0), index=df.index)
+    avg_tr = atr(df, period).replace(0, np.nan)
+    plus_di = 100 * plus_dm.ewm(alpha=1 / period, adjust=False).mean() / avg_tr
+    minus_di = 100 * minus_dm.ewm(alpha=1 / period, adjust=False).mean() / avg_tr
     dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
-    adx = dx.ewm(alpha=1 / period, adjust=False).mean()
-    return adx, plus_di, minus_di
+    return dx.ewm(alpha=1 / period, adjust=False).mean(), plus_di, minus_di
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def download_history(symbol, period):
     ticker = symbol if "." in symbol else symbol + ".NS"
     data = yf.download(
-        ticker,
-        period=period,
-        interval="1d",
-        auto_adjust=True,
-        progress=False,
-        threads=False
+        ticker, period=period, interval="1d", auto_adjust=True,
+        progress=False, threads=False
     )
     if data is None or data.empty:
         return None
-
     if isinstance(data.columns, pd.MultiIndex):
         data.columns = data.columns.get_level_values(0)
-
     required = ["Open", "High", "Low", "Close", "Volume"]
-    if not all(column in data.columns for column in required):
+    if not all(c in data.columns for c in required):
         return None
-
     data = data[required].dropna().copy()
-    if len(data) < 220:
-        return None
-    return data
+    return data if len(data) >= 220 else None
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def download_nifty(period):
     data = yf.download(
-        "^NSEI",
-        period=period,
-        interval="1d",
-        auto_adjust=True,
-        progress=False,
-        threads=False
+        "^NSEI", period=period, interval="1d", auto_adjust=True,
+        progress=False, threads=False
     )
     if data is None or data.empty:
         return None
     if isinstance(data.columns, pd.MultiIndex):
         data.columns = data.columns.get_level_values(0)
-    if "Close" not in data:
-        return None
-    return get_series(data, "Close").dropna()
+    return get_series(data, "Close").dropna() if "Close" in data else None
 
 def analyse_stock(symbol, data, nifty_close, target_percent, stop_multiple):
     close = get_series(data, "Close")
-    open_price = get_series(data, "Open")
+    opn = get_series(data, "Open")
     volume = get_series(data, "Volume")
+    high = get_series(data, "High")
+    low = get_series(data, "Low")
 
-    e20 = ema(close, 20)
-    e50 = ema(close, 50)
-    e200 = ema(close, 200)
-    rsi_values = rsi(close)
-    atr_values = atr(data)
-    adx_values, plus_di, minus_di = adx_di(data)
-    volume_average = volume.rolling(20).mean()
-    previous_high_20 = get_series(data, "High").shift(1).rolling(20).max()
-    previous_low_20 = get_series(data, "Low").shift(1).rolling(20).min()
+    e20, e50, e200 = ema(close, 20), ema(close, 50), ema(close, 200)
+    rsi_v, atr_v = rsi(close), atr(data)
+    adx_v, plus_di, minus_di = adx_di(data)
+    vol_avg = volume.rolling(20).mean()
+    high20, low20 = high.shift(1).rolling(20).max(), low.shift(1).rolling(20).min()
 
-    valid = pd.concat(
-        [close, e20, e50, e200, rsi_values, atr_values, adx_values,
-         plus_di, minus_di, volume_average, previous_high_20, previous_low_20],
+    combined = pd.concat(
+        [close, e20, e50, e200, rsi_v, atr_v, adx_v, plus_di, minus_di,
+         vol_avg, high20, low20],
         axis=1
     ).dropna()
-
-    if len(valid) < 2:
+    if len(combined) < 2:
         return None
 
-    latest_date = valid.index[-1]
-    price = float(close.loc[latest_date])
-    if not np.isfinite(price) or price <= 0:
-        return None
+    dt = combined.index[-1]
+    price = float(close.loc[dt])
+    row = combined.iloc[-1]
 
-    # Weekly analysis uses the last completed weekly candle, not the current partial week.
     weekly = data.resample("W-FRI").agg(
         {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
     ).dropna()
-    weekly_close = get_series(weekly, "Close")
-    weekly_bull = False
-    weekly_bear = False
-    if len(weekly_close) >= 55:
-        w20 = ema(weekly_close, 20)
-        w50 = ema(weekly_close, 50)
-        completed = -2
-        weekly_bull = (
-            weekly_close.iloc[completed] > w20.iloc[completed] >
-            w50.iloc[completed]
-        )
-        weekly_bear = (
-            weekly_close.iloc[completed] < w20.iloc[completed] <
-            w50.iloc[completed]
-        )
+    wc = get_series(weekly, "Close")
+    weekly_bull = weekly_bear = False
+    if len(wc) >= 55:
+        w20, w50 = ema(wc, 20), ema(wc, 50)
+        # Previous completed week avoids a partial current week.
+        weekly_bull = wc.iloc[-2] > w20.iloc[-2] > w50.iloc[-2]
+        weekly_bear = wc.iloc[-2] < w20.iloc[-2] < w50.iloc[-2]
 
-    # Relative strength compares the last 20 available sessions for stock and NIFTY.
-    relative_strength = 0.0
+    rel = 0.0
     if nifty_close is not None and len(nifty_close) >= 21 and len(close.dropna()) >= 21:
-        stock_series = close.dropna()
-        stock_return = float(stock_series.iloc[-1] / stock_series.iloc[-21] - 1)
-        nifty_return = float(nifty_close.iloc[-1] / nifty_close.iloc[-21] - 1)
-        relative_strength = stock_return - nifty_return
+        sc = close.dropna()
+        rel = float(sc.iloc[-1] / sc.iloc[-21] - nifty_close.iloc[-1] / nifty_close.iloc[-21])
 
-    row = valid.iloc[-1]
-    bullish_score = 0
-    bearish_score = 0
+    # Combined columns are in this fixed order:
+    # Close, EMA20, EMA50, EMA200, RSI, ATR, ADX, +DI, -DI, VolAvg, High20, Low20
+    ema20_v, ema50_v, ema200_v = float(row.iloc[1]), float(row.iloc[2]), float(row.iloc[3])
+    rsi_value, atr_value, adx_value = float(row.iloc[4]), float(row.iloc[5]), float(row.iloc[6])
+    pdi, mdi = float(row.iloc[7]), float(row.iloc[8])
+    volume_average = float(row.iloc[9])
+    prior_high, prior_low = float(row.iloc[10]), float(row.iloc[11])
+    vol_ratio = float(volume.loc[dt] / volume_average) if volume_average > 0 else 0
+    open_value = float(opn.loc[dt])
 
-    # Daily trend alignment: 25 points.
-    bullish_score += 15 if price > row.iloc[1] > row.iloc[2] else (7 if price > row.iloc[1] else 0)
-    bearish_score += 15 if price < row.iloc[1] < row.iloc[2] else (7 if price < row.iloc[1] else 0)
-    bullish_score += 10 if row.iloc[2] > row.iloc[3] else 0
-    bearish_score += 10 if row.iloc[2] < row.iloc[3] else 0
+    bull = bear = 0
+    bull += 15 if price > ema20_v > ema50_v else (7 if price > ema20_v else 0)
+    bear += 15 if price < ema20_v < ema50_v else (7 if price < ema20_v else 0)
+    bull += 10 if ema50_v > ema200_v else 0
+    bear += 10 if ema50_v < ema200_v else 0
+    bull += 15 if adx_value >= 20 and pdi > mdi else 0
+    bear += 15 if adx_value >= 20 and mdi > pdi else 0
+    bull += 10 if 52 <= rsi_value <= 72 else (5 if 50 < rsi_value < 52 else 0)
+    bear += 10 if 28 <= rsi_value <= 48 else (5 if 48 <= rsi_value < 50 else 0)
+    bull += 15 if rel > 0.02 else (7 if rel > 0 else 0)
+    bear += 15 if rel < -0.02 else (7 if rel < 0 else 0)
+    bull += 10 if price > prior_high else (5 if price > open_value and price > ema20_v else 0)
+    bear += 10 if price < prior_low else (5 if price < open_value and price < ema20_v else 0)
+    bull += 10 if vol_ratio >= 1.5 and price > open_value else (5 if vol_ratio >= 1.1 and price > open_value else 0)
+    bear += 10 if vol_ratio >= 1.5 and price < open_value else (5 if vol_ratio >= 1.1 and price < open_value else 0)
+    bull += 15 if weekly_bull else 0
+    bear += 15 if weekly_bear else 0
 
-    # Directional strength: 15 points.
-    adx_value = float(adx_values.loc[latest_date])
-    pdi = float(plus_di.loc[latest_date])
-    mdi = float(minus_di.loc[latest_date])
-    bullish_score += 15 if adx_value >= 20 and pdi > mdi else 0
-    bearish_score += 15 if adx_value >= 20 and mdi > pdi else 0
+    direction = "BULLISH" if bull >= bear else "BEARISH"
+    score = max(bull, bear)
+    weekly_ok = weekly_bull if direction == "BULLISH" else weekly_bear
+    di_ok = pdi > mdi if direction == "BULLISH" else mdi > pdi
+    extension = abs(price - ema20_v) / ema20_v * 100
+    qualified = score >= 55 and weekly_ok and di_ok and not (extension > 8) and adx_value >= 18
 
-    # RSI momentum: 10 points.
-    rsi_value = float(rsi_values.loc[latest_date])
-    bullish_score += 10 if 52 <= rsi_value <= 72 else (5 if 50 < rsi_value < 52 else 0)
-    bearish_score += 10 if 28 <= rsi_value <= 48 else (5 if 48 <= rsi_value < 50 else 0)
-
-    # Relative strength: 15 points.
-    bullish_score += 15 if relative_strength > 0.02 else (7 if relative_strength > 0 else 0)
-    bearish_score += 15 if relative_strength < -0.02 else (7 if relative_strength < 0 else 0)
-
-    # Breakout/breakdown and volume: 20 points.
-    high20 = float(previous_high_20.loc[latest_date])
-    low20 = float(previous_low_20.loc[latest_date])
-    vol_avg = float(volume_average.loc[latest_date])
-    latest_volume = float(volume.loc[latest_date])
-    volume_ratio = latest_volume / vol_avg if vol_avg > 0 else 0
-    today_open = float(open_price.loc[latest_date])
-
-    bullish_score += 10 if price > high20 else (5 if price > today_open and price > float(row.iloc[1]) else 0)
-    bearish_score += 10 if price < low20 else (5 if price < today_open and price < float(row.iloc[1]) else 0)
-    bullish_score += 10 if volume_ratio >= 1.5 and price > today_open else (5 if volume_ratio >= 1.1 and price > today_open else 0)
-    bearish_score += 10 if volume_ratio >= 1.5 and price < today_open else (5 if volume_ratio >= 1.1 and price < today_open else 0)
-
-    # Weekly trend: 15 points.
-    bullish_score += 15 if weekly_bull else 0
-    bearish_score += 15 if weekly_bear else 0
-
-    direction = "BULLISH" if bullish_score >= bearish_score else "BEARISH"
-    score = int(max(bullish_score, bearish_score))
-    weekly_confirmed = weekly_bull if direction == "BULLISH" else weekly_bear
-    directional_di = pdi > mdi if direction == "BULLISH" else mdi > pdi
-
-    ema20_value = float(ema(close, 20).loc[latest_date])
-    extension_pct = abs(price - ema20_value) / ema20_value * 100
-    too_extended = extension_pct > 8
-
-    qualified = (
-        score >= 55 and weekly_confirmed and directional_di and
-        not too_extended and adx_value >= 18
-    )
-
-    atr_value = float(atr_values.loc[latest_date])
     if direction == "BULLISH":
         target = price * (1 + target_percent / 100)
         stop = max(0.01, price - stop_multiple * atr_value)
-        target_room_warning = high20 > price and high20 < target
+        obstacle = prior_high > price and prior_high < target
     else:
         target = price * (1 - target_percent / 100)
         stop = price + stop_multiple * atr_value
-        target_room_warning = low20 < price and low20 > target
+        obstacle = prior_low < price and prior_low > target
 
     reasons = []
-    if weekly_confirmed:
-        reasons.append("weekly trend aligned")
-    if directional_di and adx_value >= 18:
-        reasons.append("directional strength confirmed")
-    if direction == "BULLISH" and relative_strength > 0:
-        reasons.append("outperforming NIFTY")
-    if direction == "BEARISH" and relative_strength < 0:
-        reasons.append("underperforming NIFTY")
-    if volume_ratio >= 1.1:
-        reasons.append("volume above 20-day average")
-    if direction == "BULLISH" and price > high20:
-        reasons.append("20-day breakout")
-    if direction == "BEARISH" and price < low20:
-        reasons.append("20-day breakdown")
+    if weekly_ok: reasons.append("weekly trend aligned")
+    if di_ok and adx_value >= 18: reasons.append("directional strength confirmed")
+    if (direction == "BULLISH" and rel > 0) or (direction == "BEARISH" and rel < 0):
+        reasons.append("relative strength supports direction")
+    if vol_ratio >= 1.1: reasons.append("volume above 20-day average")
+    if (direction == "BULLISH" and price > prior_high) or (direction == "BEARISH" and price < prior_low):
+        reasons.append("20-day breakout/breakdown")
 
     return {
-        "Symbol": symbol,
-        "Direction": direction,
-        "Score": score,
-        "Entry reference": price,
-        "Underlying target": target,
-        "Stop-loss": stop,
-        "RSI": rsi_value,
-        "ADX": adx_value,
-        "Relative strength vs NIFTY (%)": relative_strength * 100,
-        "Volume vs 20-day average": volume_ratio,
-        "Weekly confirmation": weekly_confirmed,
-        "Target room warning": target_room_warning,
-        "Qualified": qualified,
-        "Reason": ", ".join(reasons) if reasons else "Trend/momentum conditions",
-        "Data date": str(latest_date.date())
+        "Symbol": symbol, "Direction": direction, "Score": int(score),
+        "Entry": price, "Target": target, "Stop-loss": stop,
+        "RSI": rsi_value, "ADX": adx_value, "Relative strength (%)": rel * 100,
+        "Volume ratio": vol_ratio, "Qualified": qualified,
+        "Obstacle warning": obstacle, "Reason": ", ".join(reasons) or "Trend and momentum conditions",
+        "Data date": str(dt.date())
     }
 
-if scan_button:
-    if not symbols:
-        st.error("Please upload an F&O symbol CSV or enter stock symbols.")
-        st.stop()
-
-    symbols = list(dict.fromkeys(symbols))[:250]
-    nifty = download_nifty(lookback)
-    results = []
+def run_scan(stock_symbols, period, min_score, target, stop_mult):
+    nifty = download_nifty(period)
+    output, errors = [], []
     progress = st.progress(0)
     status = st.empty()
-
-    for index, symbol in enumerate(symbols):
-        status.write(f"Scanning {symbol} ({index + 1}/{len(symbols)})")
+    for i, symbol in enumerate(stock_symbols):
+        status.write(f"Refreshing {symbol} ({i + 1}/{len(stock_symbols)})")
         try:
-            history = download_history(symbol, lookback)
-            if history is not None:
-                result = analyse_stock(
-                    symbol, history, nifty, target_pct, stop_atr
-                )
-                if result is not None:
-                    results.append(result)
-        except Exception:
-            # Skip unavailable or malformed symbols; continue scanning the universe.
-            pass
-        progress.progress((index + 1) / len(symbols))
-
+            history = download_history(symbol, period)
+            if history is None:
+                errors.append(f"{symbol}: no usable price history")
+            else:
+                result = analyse_stock(symbol, history, nifty, target, stop_mult)
+                if result:
+                    output.append(result)
+                else:
+                    errors.append(f"{symbol}: insufficient indicator history")
+        except Exception as exc:
+            errors.append(f"{symbol}: {str(exc)[:120]}")
+        progress.progress((i + 1) / len(stock_symbols))
     status.empty()
     progress.empty()
 
-    if not results:
-        st.error("No usable historical data was returned. Check symbols and data-provider availability.")
-        st.stop()
+    df = pd.DataFrame(output)
+    if not df.empty:
+        df = df[(df["Qualified"]) & (df["Score"] >= min_score)]
+        df = df.sort_values("Score", ascending=False).head(3).reset_index(drop=True)
+    return df, errors
 
-    results_df = pd.DataFrame(results)
-    qualified = results_df[
-        (results_df["Qualified"]) &
-        (results_df["Score"] >= minimum_score)
-    ].sort_values("Score", ascending=False)
-
-    top_three = qualified.head(3)
-
-    st.subheader("Top qualifying opportunities")
-
-    if top_three.empty:
-        st.info("No stocks currently meet your filters. No trade is the correct result when setups are weak.")
+if refresh_clicked:
+    clean_symbols = list(dict.fromkeys(symbols))
+    if not clean_symbols:
+        st.error("First upload your NSE F&O symbols CSV or enter stock symbols in the sidebar.")
     else:
-        for rank, (_, item) in enumerate(top_three.iterrows(), start=1):
-            direction_color = "🟢" if item["Direction"] == "BULLISH" else "🔴"
+        with st.spinner("Refreshing market data and scanning your stocks..."):
+            fresh_results, fresh_errors = run_scan(
+                clean_symbols, lookback, minimum_score, target_pct, stop_atr
+            )
+        st.session_state.scan_results = fresh_results
+        st.session_state.scan_errors = fresh_errors
+        st.session_state.last_updated = datetime.now(TZ)
+
+if st.session_state.scan_results is not None:
+    st.markdown("## Top qualifying stocks")
+    if st.session_state.last_updated:
+        st.caption(
+            "Last updated: " +
+            st.session_state.last_updated.strftime("%d %b %Y • %I:%M:%S %p IST")
+        )
+
+    results = st.session_state.scan_results
+    if results.empty:
+        st.info("No stocks passed the filters in the latest scan. No trade is better than a weak trade.")
+    else:
+        for rank, (_, item) in enumerate(results.iterrows(), start=1):
+            marker = "🟢" if item["Direction"] == "BULLISH" else "🔴"
             with st.container(border=True):
-                st.markdown(f"### #{rank}  {item['Symbol']}  {direction_color} {item['Direction']}")
-                metric1, metric2, metric3, metric4 = st.columns(4)
-                metric1.metric("Technical score", f"{item['Score']}/100")
-                metric2.metric("Entry reference", f"₹{item['Entry reference']:,.2f}")
-                metric3.metric("Underlying target", f"₹{item['Underlying target']:,.2f}")
-                metric4.metric("Stop-loss", f"₹{item['Stop-loss']:,.2f}")
-
-                detail1, detail2, detail3 = st.columns(3)
-                detail1.metric("RSI", f"{item['RSI']:.1f}")
-                detail2.metric("ADX", f"{item['ADX']:.1f}")
-                detail3.metric("Relative strength vs NIFTY", f"{item['Relative strength vs NIFTY (%)']:+.2f}%")
-
-                st.write("**Why selected:** " + item["Reason"])
-                if item["Target room warning"]:
-                    st.warning("Recent 20-day price structure may obstruct the target. Check weekly resistance/support before entry.")
-                st.caption(
-                    f"Volume / 20-day average: {item['Volume vs 20-day average']:.2f}x  •  "
-                    f"Data date: {item['Data date']}"
-                )
+                st.markdown(f"### #{rank}  {item['Symbol']}  {marker} {item['Direction']}")
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Technical score", f"{item['Score']}/100")
+                c2.metric("Entry reference", f"₹{item['Entry']:,.2f}")
+                c3.metric("Target (underlying)", f"₹{item['Target']:,.2f}")
+                c4.metric("Stop-loss", f"₹{item['Stop-loss']:,.2f}")
+                a, b, c = st.columns(3)
+                a.metric("RSI", f"{item['RSI']:.1f}")
+                b.metric("ADX", f"{item['ADX']:.1f}")
+                c.metric("Relative strength", f"{item['Relative strength (%)']:+.2f}%")
+                st.write("**Reason:** " + item["Reason"])
+                if item["Obstacle warning"]:
+                    st.warning("A nearby 20-day price level may obstruct the 5% target. Check higher-timeframe levels.")
+                st.caption(f"Price data date: {item['Data date']}")
                 st.info(
-                    "Entry is the latest available daily close reference, not a live executable quote. "
-                    "Wait for your entry trigger and confirm the current price."
+                    "Entry is the latest available daily close, not a live order price. "
+                    "Confirm the trigger and current quote before trading."
                 )
 
-    st.subheader("Options execution")
-    st.write(
-        "Monthly CE/PE strike, premium, Greeks, implied volatility and option stop/target "
-        "are intentionally not guessed. These require a connected broker-grade options-chain feed. "
-        "The stock scanner above is the underlying-direction shortlist."
-    )
+    if st.session_state.scan_errors:
+        with st.expander(f"Data issues ({len(st.session_state.scan_errors)})"):
+            st.write("Some symbols could not be scanned:")
+            for issue in st.session_state.scan_errors[:50]:
+                st.write("• " + issue)
 
-    with st.expander("Show scan diagnostics"):
-        display_cols = [
-            "Symbol", "Direction", "Score", "Entry reference", "Underlying target",
-            "Stop-loss", "RSI", "ADX", "Relative strength vs NIFTY (%)",
-            "Volume vs 20-day average", "Weekly confirmation", "Qualified",
-            "Reason", "Data date"
-        ]
-        st.dataframe(
-            results_df[display_cols].sort_values("Score", ascending=False),
-            use_container_width=True,
-            hide_index=True
-        )
-        st.download_button(
-            "Download scan results CSV",
-            results_df.to_csv(index=False).encode("utf-8"),
-            "132_stock_scan_results.csv",
-            "text/csv"
-        )
+    st.download_button(
+        "Download latest results CSV",
+        results.to_csv(index=False).encode("utf-8"),
+        "132_top3_results.csv",
+        "text/csv",
+        disabled=results.empty
+    )
+else:
+    st.info("No scan has been run yet. Select your F&O universe and tap **Refresh scan now**.")
 
 st.caption(
-    "Scoring is a ranking heuristic, not a probability of profit. Historical results, "
-    "live broker data, option Greeks, contract lot sizes, expiry calendars, costs and "
-    "out-of-sample backtesting are required before production trading use."
+    "The score is a technical ranking, not a probability of profit. This version scans underlying "
+    "stock prices only. Live monthly CE/PE strike and premium selection needs a broker options-chain API."
 )
