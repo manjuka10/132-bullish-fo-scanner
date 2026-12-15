@@ -10,8 +10,7 @@ st.set_page_config(page_title="1-3-2 Trade Finder", page_icon="📈", layout="wi
 IST = ZoneInfo("Asia/Kolkata")
 
 st.title("📈 1-3-2 Trade Finder")
-st.caption("Top 3 NSE F&O stock setups • 10% underlying target • Monthly options workflow • Bullish and bearish")
-st.warning("Research scanner only. During NSE market hours, signals use the latest completed Yahoo Finance 5-minute price; after market hours, signals use the latest daily closing price. Yahoo data may be delayed or incomplete. Targets refer to the underlying share price; options-chain and strike selection remain separate.")
+st.caption("NSE F&O • Top 3 bullish and bearish setups • 10% target")
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def load_universe():
@@ -437,9 +436,7 @@ with c2:
     else:
         st.info("LAST SCAN COMPLETED: Not scanned yet — tap REFRESH SCAN")
 session_mode = "MARKET OPEN — intraday reference" if is_nse_market_hours() else "MARKET CLOSED — closing-price reference"
-st.caption(f"Price mode: {session_mode}")
-st.caption(f"Loaded {len(symbols)} NSE F&O stock underlyings • Source: {universe_source}")
-st.caption("No CSV upload or manual symbol entry is required.")
+st.caption(f"{session_mode} • {len(symbols)} F&O stocks")
 
 if "results" not in st.session_state: st.session_state.results=None
 if "scan_stats" not in st.session_state: st.session_state.scan_stats=None
@@ -450,7 +447,7 @@ if not symbols:
 if refresh:
     load_universe.clear()
     symbols, universe_source = load_universe()
-    st.caption(f"Universe refreshed from: {universe_source}")
+
     if not symbols:
         st.error("NSE did not provide a valid F&O contract file. Scan cancelled; no fallback symbols are used.")
         st.stop()
@@ -514,53 +511,53 @@ if refresh:
         st.rerun()
 
 if st.session_state.results is None:
-    st.info("Tap REFRESH SCAN. The app will scan the loaded stock universe automatically.")
+    st.info("Tap REFRESH SCAN to find qualifying stocks.")
 else:
     st.subheader("TOP QUALIFYING OPPORTUNITIES")
     result=st.session_state.results
     if result.empty:
-        st.warning("No stocks passed the daily filters and session-appropriate 5-minute confirmation. No trade is better than a weak trade.")
+        st.warning("No qualifying stocks found in this scan.")
     else:
         for i,row in result.iterrows():
             icon="🟢" if row["Direction"]=="BULLISH" else "🔴"
             with st.container(border=True):
                 st.markdown(f"### #{i+1} {row['Stock']} {icon} {row['Direction']}")
                 a,b,c,d=st.columns(4)
-                a.metric("Technical score",f"{row['Score']}/100")
-                reference_label = "Live-session reference" if row["Price basis"] == "Latest completed 5m price" else "Closing-price reference"
+                a.metric("Score",f"{row['Score']}/100")
+                reference_label = "Live price" if row["Price basis"] == "Latest completed 5m price" else "Closing price"
                 b.metric(reference_label,f"₹{row['Reference price']:,.2f}")
-                c.metric("Entry trigger",f"₹{row['Entry trigger']:,.2f}")
-                d.metric("10% underlying target",f"₹{row['Underlying target (10%)']:,.2f}")
+                c.metric("Entry",f"₹{row['Entry trigger']:,.2f}")
+                d.metric("10% target",f"₹{row['Underlying target (10%)']:,.2f}")
+
                 e,f=st.columns(2)
                 e.metric("Stop-loss",f"₹{row['Stop-loss']:,.2f}")
                 f.metric("Entry status",row["Trigger status"])
 
-                # Full-width status block prevents truncation on narrow mobile screens.
                 recommendation_status = str(row["Recommendation status"])
-                st.markdown("**STATUS VS RECOMMENDATION**")
                 if recommendation_status == "TARGET HIT":
-                    st.success("🎯 " + recommendation_status)
+                    st.success("🎯 TARGET HIT")
                 elif recommendation_status == "STOP-LOSS HIT":
-                    st.error("🛑 " + recommendation_status)
+                    st.error("🛑 STOP-LOSS HIT")
                 elif recommendation_status == "ENTRY TRIGGERED — IN PROGRESS":
-                    st.info("🔵 " + recommendation_status)
+                    st.info("🔵 ENTRY TRIGGERED — IN PROGRESS")
                 else:
-                    st.warning("⚪ " + recommendation_status)
-                st.caption(f"Status checked at {row['Status checked at']} • Reference: {row['Price basis']}")
-                st.caption(f"20D support ₹{row['20D support']:,.2f} • 20D resistance ₹{row['20D resistance']:,.2f}")
-                st.markdown("**5-minute Yahoo Finance confirmation**")
+                    st.warning("⚪ WAITING FOR ENTRY")
+                st.caption(f"Checked: {row['Status checked at']}")
+
+                st.markdown("**5-minute confirmation**")
                 x1,x2,x3,x4=st.columns(4)
                 x1.metric("5m price", "N/A" if pd.isna(row["5m price"]) else f"₹{row['5m price']:,.2f}")
                 x2.metric("5m RSI", "N/A" if pd.isna(row["5m RSI"]) else f"{row['5m RSI']:.1f}")
-                x3.metric("5m EMA trend", str(row["5m EMA trend"]))
-                x4.metric("5m volume ratio", "N/A" if pd.isna(row["5m volume ratio"]) else f"{row['5m volume ratio']:.2f}x")
-                st.caption(f"5m status: {row['5m confirmation']} • Last completed 5m candle: {row['5m candle time']} • Data: {row['5m freshness']}")
-                st.write("**Why selected:** "+str(row["Reason"]))
-                st.caption(f"RSI {row['RSI']:.1f} • ADX {row['ADX']:.1f} • MACD {row['MACD']} • Relative strength {row['Relative strength (%)']:+.2f}% • Volume ratio {row['Volume ratio']:.2f}x • Price data date {row['Price data date']}")
-                st.info("During market hours, the reference is the latest completed Yahoo Finance 5-minute candle (not a guaranteed real-time broker quote); after market hours, it is the latest daily close. Confirm the quote and monthly option liquidity with your broker before trading.")
-    stats=st.session_state.scan_stats or {}
-    st.caption(f"Usable daily histories: {stats.get('usable',0)} / {stats.get('universe',0)} • Daily candidates: {stats.get('daily_candidates',0)} • 5m checked: {stats.get('intraday_checked',0)} • 5m unavailable: {stats.get('intraday_unavailable',0)}")
+                x3.metric("EMA trend", str(row["5m EMA trend"]))
+                x4.metric("Volume", "N/A" if pd.isna(row["5m volume ratio"]) else f"{row['5m volume ratio']:.2f}x")
+                st.caption(f"5m: {row['5m confirmation']} • Candle: {row['5m candle time']}")
+
+                st.caption(
+                    f"RSI {row['RSI']:.1f} • ADX {row['ADX']:.1f} • MACD {row['MACD']} • "
+                    f"Relative strength {row['Relative strength (%)']:+.2f}% • "
+                    f"20D support ₹{row['20D support']:,.2f} • 20D resistance ₹{row['20D resistance']:,.2f}"
+                )
     if not result.empty:
         st.download_button("Download Top 3 CSV",result.to_csv(index=False).encode("utf-8"),"132_top3.csv","text/csv")
 
-st.caption("During market hours, confirmation uses the latest completed 5-minute Yahoo Finance candle; after market hours, it uses the latest completed 5-minute candle from the same session as the latest daily close. Yahoo intraday data may be delayed, incomplete or unavailable; stale candles are rejected. Options-chain and strike selection remain separate. Recommendation status compares the selected reference price with entry, 10% target and stop-loss; it updates when you refresh the scan. Scores are rankings, not probabilities of profit.")
+
