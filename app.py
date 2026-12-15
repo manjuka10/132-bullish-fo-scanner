@@ -1,199 +1,319 @@
+
 import streamlit as st
 import pandas as pd
 import numpy as np
 import yfinance as yf
-import requests, gzip, io, re
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, timedelta
+from io import StringIO
 
-st.set_page_config(page_title="1-3-2 Bullish F&O Scanner", layout="wide")
-st.title("📈 1-3-2 Bullish F&O Scanner")
-st.caption("Automatic NSE individual-stock F&O universe • Daily technical screening")
+st.set_page_config(page_title="1-3-2 Options Trade Finder", page_icon="📈", layout="wide")
 
-NSE_HEADERS = {
- "User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125 Safari/537.36",
- "Accept":"*/*","Referer":"https://www.nseindia.com/"
-}
-CACHE_FILE="fo_symbols_cache.csv"
-IST = ZoneInfo("Asia/Kolkata")
-def ist_now(): return datetime.now(IST)
+st.title("📈 1-3-2 Options Trade Finder")
+st.caption("NSE F&O stock scanner • Monthly expiry workflow • Top 3 candidates • Research tool, not trade advice")
 
-def get_nse_fo_symbols():
-    """Fetch current NSE F&O underlyings via NSE's underlying API; use FYERS FO master fallback."""
-    errors=[]
-    # NSE's public underlying-information endpoint (JSON)
-    nse_urls=[
-      "https://www.nseindia.com/api/underlying-information",
-      "https://www.nseindia.com/api/underlying-information?type=equity"
-    ]
-    headers={
-      "User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
-      "Accept":"application/json,text/plain,*/*",
-      "Referer":"https://www.nseindia.com/"
+st.warning(
+    "Data limitation: Yahoo Finance data is unofficial and may be delayed, incomplete or adjusted. "
+    "Do not place trades from this prototype without checking live prices, NSE/broker option-chain data, "
+    "contract specifications, expiry, liquidity and execution costs. The app does not guarantee a 5% move."
+)
+
+with st.sidebar:
+    st.header("Scanner settings")
+    universe_mode = st.radio("Stock universe", ["Upload F&O universe CSV", "Enter symbols manually"])
+    if universe_mode == "Upload F&O universe CSV":
+        universe_file = st.file_uploader("CSV with a Symbol column (e.g. RELIANCE)", type=["csv"])
+        symbols = []
+        if universe_file:
+            u = pd.read_csv(universe_file)
+            col = next((c for c in u.columns if c.lower() in ["symbol", "ticker", "stock"]), None)
+            if col:
+                symbols = u[col].dropna().astype(str).str.strip().str.upper().tolist()
+            else:
+                st.error("CSV needs a Symbol, Ticker or Stock column.")
+    else:
+        raw_symbols = st.text_area("NSE symbols, comma separated", "RELIANCE,HDFCBANK,ICICIBANK,INFY,TCS")
+        symbols = [x.strip().upper() for x in raw_symbols.split(",") if x.strip()]
+
+    period = st.selectbox("Historical lookback", ["1y", "2y", "5y"], index=1)
+    interval = st.selectbox("Signal timeframe", ["1d"], index=0)
+    min_score = st.slider("Minimum setup score", 50, 95, 75)
+    target_pct = st.slider("Minimum underlying target (%)", 5.0, 12.0, 5.0, 0.5)
+    atr_stop_mult = st.slider("Stop-loss distance (ATR multiple)", 1.0, 3.0, 1.5, 0.1)
+    max_results = 3
+    run_scan = st.button("🔍 Scan top 3 stocks", type="primary", use_container_width=True)
+
+st.subheader("How ranking works")
+st.write(
+    "The scanner combines trend alignment, momentum, directional strength, relative strength, "
+    "volume confirmation and proximity to a valid breakout. It ranks bullish and bearish candidates "
+    "separately, then returns the strongest qualifying setups. A score is a ranking score, not a "
+    "statistical probability of profit."
+)
+
+def ema(s, n):
+    return s.ewm(span=n, adjust=False).mean()
+
+def rsi(s, n=14):
+    d = s.diff()
+    up = d.clip(lower=0).ewm(alpha=1/n, adjust=False).mean()
+    down = (-d.clip(upper=0)).ewm(alpha=1/n, adjust=False).mean()
+    rs = up / down.replace(0, np.nan)
+    return 100 - 100/(1+rs)
+
+def atr(df, n=14):
+    prev = df["Close"].shift(1)
+    tr = pd.concat([
+        df["High"] - df["Low"],
+        (df["High"] - prev).abs(),
+        (df["Low"] - prev).abs()
+    ], axis=1).max(axis=1)
+    return tr.ewm(alpha=1/n, adjust=False).mean()
+
+def adx_di(df, n=14):
+    up = df["High"].diff()
+    dn = -df["Low"].diff()
+    plus_dm = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)
+    minus_dm = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index)
+    a = atr(df, n)
+    plus_di = 100 * plus_dm.ewm(alpha=1/n, adjust=False).mean() / a.replace(0, np.nan)
+    minus_di = 100 * minus_dm.ewm(alpha=1/n, adjust=False).mean() / a.replace(0, np.nan)
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+    adx = dx.ewm(alpha=1/n, adjust=False).mean()
+    return adx, plus_di, minus_di
+
+def download_symbol(sym, period):
+    ticker = sym if "." in sym else sym + ".NS"
+    df = yf.download(ticker, period=period, interval="1d", auto_adjust=False, progress=False, threads=False)
+    if df is None or df.empty:
+        return None
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    needed = ["Open", "High", "Low", "Close", "Volume"]
+    if not all(c in df.columns for c in needed):
+        return None
+    df = df[needed].dropna().copy()
+    if len(df) < 220:
+        return None
+    return df
+
+def analyse(sym, df, target_pct, stop_mult):
+    d = df.copy()
+    c = d["Close"]
+    d["EMA20"] = ema(c, 20)
+    d["EMA50"] = ema(c, 50)
+    d["EMA200"] = ema(c, 200)
+    d["RSI"] = rsi(c)
+    d["ATR"] = atr(d)
+    d["ADX"], d["PLUS_DI"], d["MINUS_DI"] = adx_di(d)
+    d["VOL20"] = d["Volume"].rolling(20).mean()
+    d["HIGH20"] = d["High"].shift(1).rolling(20).max()
+    d["LOW20"] = d["Low"].shift(1).rolling(20).min()
+    d = d.dropna()
+    if d.empty:
+        return None
+    x = d.iloc[-1]
+    prev = d.iloc[-2]
+    price = float(x["Close"])
+    if not np.isfinite(price) or price <= 0:
+        return None
+
+    # Weekly trend uses completed weekly bars, avoiding use of the current partial week.
+    w = df.resample("W-FRI").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna()
+    weekly_ok = False
+    weekly_bear = False
+    if len(w) >= 45:
+        w20, w50 = ema(w["Close"], 20).iloc[-2], ema(w["Close"], 50).iloc[-2]
+        wc = float(w["Close"].iloc[-2])
+        weekly_ok = wc > w20 and w20 > w50
+        weekly_bear = wc < w20 and w20 < w50
+
+    # NIFTY relative strength: compare 20-session stock return with NIFTY 20-session return.
+    rel = 0.0
+    try:
+        nifty = yf.download("^NSEI", period="6mo", interval="1d", auto_adjust=False, progress=False)
+        if isinstance(nifty.columns, pd.MultiIndex):
+            nifty.columns = nifty.columns.get_level_values(0)
+        if "Close" in nifty and len(nifty) >= 25:
+            nc = nifty["Close"].dropna()
+            sc = c.dropna()
+            stock_ret = float(sc.iloc[-1] / sc.iloc[-21] - 1)
+            nifty_ret = float(nc.iloc[-1] / nc.iloc[-21] - 1)
+            rel = stock_ret - nifty_ret
+    except Exception:
+        rel = 0.0
+
+    bull = 0
+    bear = 0
+    bull += 15 if price > x["EMA20"] > x["EMA50"] else (7 if price > x["EMA20"] else 0)
+    bear += 15 if price < x["EMA20"] < x["EMA50"] else (7 if price < x["EMA20"] else 0)
+    bull += 10 if x["EMA50"] > x["EMA200"] else 0
+    bear += 10 if x["EMA50"] < x["EMA200"] else 0
+    bull += 10 if x["ADX"] >= 20 and x["PLUS_DI"] > x["MINUS_DI"] else 0
+    bear += 10 if x["ADX"] >= 20 and x["MINUS_DI"] > x["PLUS_DI"] else 0
+    bull += 10 if 52 <= x["RSI"] <= 72 else (5 if 50 < x["RSI"] < 52 else 0)
+    bear += 10 if 28 <= x["RSI"] <= 48 else (5 if 48 <= x["RSI"] < 50 else 0)
+    bull += 10 if rel > 0.02 else (5 if rel > 0 else 0)
+    bear += 10 if rel < -0.02 else (5 if rel < 0 else 0)
+    bull += 10 if x["Close"] > x["HIGH20"] else (5 if x["Close"] > prev["Close"] and x["Close"] > x["EMA20"] else 0)
+    bear += 10 if x["Close"] < x["LOW20"] else (5 if x["Close"] < prev["Close"] and x["Close"] < x["EMA20"] else 0)
+    vol_ratio = float(x["Volume"] / x["VOL20"]) if x["VOL20"] and x["VOL20"] > 0 else 0
+    bull += 10 if vol_ratio >= 1.5 and x["Close"] > x["Open"] else (5 if vol_ratio >= 1.1 and x["Close"] > x["Open"] else 0)
+    bear += 10 if vol_ratio >= 1.5 and x["Close"] < x["Open"] else (5 if vol_ratio >= 1.1 and x["Close"] < x["Open"] else 0)
+    bull += 10 if weekly_ok else 0
+    bear += 10 if weekly_bear else 0
+    bull = min(100, bull)
+    bear = min(100, bear)
+
+    direction = "BULLISH" if bull >= bear else "BEARISH"
+    score = bull if direction == "BULLISH" else bear
+    if direction == "BULLISH":
+        entry = price
+        target = entry * (1 + target_pct/100)
+        stop = max(0.01, entry - stop_mult * float(x["ATR"]))
+        room = float(x["HIGH20"])
+        if room > entry and room < target:
+            # target still represents required move; mark resistance warning separately
+            resistance_warning = True
+        else:
+            resistance_warning = False
+    else:
+        entry = price
+        target = entry * (1 - target_pct/100)
+        stop = entry + stop_mult * float(x["ATR"])
+        room = float(x["LOW20"])
+        resistance_warning = False
+
+    # Require score, weekly alignment, directional DI and no excessively extended price.
+    extension = abs(price - float(x["EMA20"])) / float(x["EMA20"]) * 100
+    extended = extension > 8
+    trend_confirmed = weekly_ok if direction == "BULLISH" else weekly_bear
+    di_confirmed = (x["PLUS_DI"] > x["MINUS_DI"]) if direction == "BULLISH" else (x["MINUS_DI"] > x["PLUS_DI"])
+    valid = score >= 55 and trend_confirmed and di_confirmed and not extended
+    return {
+        "Symbol": sym, "Direction": direction, "Score": int(score),
+        "Spot": round(price, 2), "Entry": round(entry, 2),
+        "Target (5%+)": round(target, 2), "Stop": round(stop, 2),
+        "RSI": round(float(x["RSI"]), 1), "ADX": round(float(x["ADX"]), 1),
+        "Rel.Strength vs NIFTY": round(rel*100, 2),
+        "Volume / 20D avg": round(vol_ratio, 2),
+        "EMA20 extension %": round(extension, 2),
+        "Weekly trend confirmed": trend_confirmed,
+        "Resistance warning": resistance_warning,
+        "Qualified": valid,
+        "Last data date": str(d.index[-1].date())
     }
-    session=requests.Session(); session.headers.update(headers)
-    try: session.get("https://www.nseindia.com",timeout=10)
-    except Exception: pass
-    for url in nse_urls:
+
+def pct_fmt(v):
+    return f"{v:+.2f}%"
+
+if run_scan:
+    if not symbols:
+        st.error("Upload a universe CSV or enter at least one NSE symbol.")
+        st.stop()
+    symbols = list(dict.fromkeys(symbols))[:250]
+    results = []
+    progress = st.progress(0)
+    status = st.empty()
+    for i, sym in enumerate(symbols):
+        status.write(f"Scanning {sym} ({i+1}/{len(symbols)})")
         try:
-            r=session.get(url,timeout=20); r.raise_for_status()
-            j=r.json()
-            # NSE response keys can change; recursively collect likely symbol fields.
-            found=set()
-            def walk(obj):
-                if isinstance(obj,dict):
-                    for k,v in obj.items():
-                        if str(k).lower() in {"symbol","underlying","underlyingsymbol","underlying_symbol"} and isinstance(v,str):
-                            s=v.strip().upper()
-                            if re.fullmatch(r"[A-Z0-9&\-]+",s): found.add(s)
-                        walk(v)
-                elif isinstance(obj,list):
-                    for v in obj: walk(v)
-            walk(j)
-            found-= {"NIFTY","BANKNIFTY","FINNIFTY","MIDCPNIFTY","NIFTYNXT50"}
-            if len(found)>=100:
-                syms=sorted(found); pd.DataFrame({"Symbol":syms}).to_csv(CACHE_FILE,index=False)
-                return syms,ist_now().strftime("%d-%b-%Y"),"NSE underlying-information API"
-        except Exception as e: errors.append("NSE API: "+str(e)[:150])
-    # Public FYERS NSE equity-derivatives symbol master fallback
-    try:
-        fy="https://public.fyers.in/sym_details/NSE_FO.csv"
-        r=requests.get(fy,headers={"User-Agent":"Mozilla/5.0"},timeout=35); r.raise_for_status()
-        raw=pd.read_csv(io.BytesIO(r.content),header=None,low_memory=False)
-        # Symbol Details typically contains NSE:SYMBOL...; identify stock underlyings
-        details=raw.astype(str).agg(" ".join,axis=1).str.upper()
-        found=set()
-        for text in details:
-            for match in re.findall(r"(?:NSE:)?([A-Z][A-Z0-9&\-]{1,20})(?:[-_](?:FUT|CE|PE)|\d{2}[A-Z]{3}\d{2,4}|[-_]\d)",text):
-                if match not in {"NIFTY","BANKNIFTY","FINNIFTY","MIDCPNIFTY","NIFTYNXT50"}: found.add(match)
-        if len(found)>=100:
-            syms=sorted(found); pd.DataFrame({"Symbol":syms}).to_csv(CACHE_FILE,index=False)
-            return syms,ist_now().strftime("%d-%b-%Y"),"FYERS NSE_FO symbol master"
-        errors.append("FYERS master: parsed only "+str(len(found))+" symbols")
-    except Exception as e: errors.append("FYERS master: "+str(e)[:150])
-    # Previous successful download only; do not hardcode/manual universe.
-    try:
-        old=pd.read_csv(CACHE_FILE)["Symbol"].dropna().astype(str).str.upper().unique().tolist()
-        if len(old)>=100: return old,"Previous successful fetch","Cached F&O list (may be stale)"
-    except Exception: pass
-    raise RuntimeError("Unable to retrieve current F&O universe. "+" | ".join(errors))
+            hist = download_symbol(sym, period)
+            if hist is not None:
+                r = analyse(sym, hist, target_pct, atr_stop_mult)
+                if r:
+                    results.append(r)
+        except Exception as e:
+            pass
+        progress.progress((i+1)/len(symbols))
+    status.empty()
+    progress.empty()
 
-def rsi(s,n=14):
-    delta=s.diff()
-    gain=delta.clip(lower=0).ewm(alpha=1/n,min_periods=n,adjust=False).mean()
-    loss=(-delta.clip(upper=0)).ewm(alpha=1/n,min_periods=n,adjust=False).mean()
-    return 100-100/(1+gain/loss.replace(0,np.nan))
+    if not results:
+        st.error("No usable data returned. Check symbols, internet access and data provider availability.")
+        st.stop()
 
-def adx_calc(df,n=14):
-    h,l,c=df.High,df.Low,df.Close
-    up=h.diff(); down=-l.diff()
-    pdm=pd.Series(np.where((up>down)&(up>0),up,0),index=df.index)
-    mdm=pd.Series(np.where((down>up)&(down>0),down,0),index=df.index)
-    tr=pd.concat([h-l,(h-c.shift()).abs(),(l-c.shift()).abs()],axis=1).max(axis=1)
-    atr=tr.ewm(alpha=1/n,min_periods=n,adjust=False).mean()
-    pdi=100*pdm.ewm(alpha=1/n,min_periods=n,adjust=False).mean()/atr
-    mdi=100*mdm.ewm(alpha=1/n,min_periods=n,adjust=False).mean()/atr
-    dx=100*(pdi-mdi).abs()/(pdi+mdi).replace(0,np.nan)
-    return dx.ewm(alpha=1/n,min_periods=n,adjust=False).mean(),pdi,mdi,atr
+    all_df = pd.DataFrame(results)
+    qualified = all_df[all_df["Qualified"]].copy()
+    qualified = qualified.sort_values("Score", ascending=False)
+    top = qualified.head(max_results)
 
-def scan_one(sym,bench,period):
-    try:
-        df=yf.download(sym+".NS",period=period,interval="1d",auto_adjust=True,progress=False,threads=False)
-        if df.empty: return {"Symbol":sym,"Error":"No Yahoo data"}
-        if isinstance(df.columns,pd.MultiIndex): df.columns=df.columns.get_level_values(0)
-        df=df.dropna()
-        if len(df)<205: return {"Symbol":sym,"Error":"Insufficient history"}
-        c=df.Close; v=df.Volume
-        df["E20"]=c.ewm(span=20,adjust=False).mean(); df["E50"]=c.ewm(span=50,adjust=False).mean(); df["E200"]=c.ewm(span=200,adjust=False).mean()
-        df["RSI"]=rsi(c); df["ADX"],df["PDI"],df["MDI"],df["ATR"]=adx_calc(df)
-        x=df.iloc[-1]
-        stock20=(c.iloc[-1]/c.iloc[-21]-1)*100
-        nifty20=(bench.iloc[-1]/bench.iloc[-21]-1)*100
-        rs=stock20-nifty20
-        avgvol=v.rolling(20).mean().iloc[-1]
-        vr=x.Volume/avgvol if avgvol and avgvol>0 else np.nan
-        # Prior 20-session breakout reference (excluding today's candle)
-        breakout_res=float(df.High.iloc[-21:-1].max())
-        # Nearest overhead resistance: local swing highs from recent 120 sessions above current close
-        highs=df.High.iloc[-121:-1].copy()
-        swing_mask=(highs.shift(1)<highs) & (highs.shift(-1)<=highs)
-        swing_levels=highs[swing_mask]
-        overhead=swing_levels[swing_levels>x.Close]
-        next_res=float(overhead.min()) if not overhead.empty else np.nan
-        trend=x.Close>x.E20>x.E50>x.E200
-        rising=x.E20>df.E20.iloc[-6]
-        breakout=x.Close>breakout_res
-        s_tr=25 if trend else (15 if x.Close>x.E50>x.E200 else (8 if x.Close>x.E200 else 0))
-        s_adx=20 if x.ADX>=25 and x.PDI>x.MDI else (12 if x.PDI>x.MDI and x.ADX>=18 else 0)
-        s_rs=20 if rs>=3 else (15 if rs>=1 else (8 if rs>0 else 0))
-        s_br=15 if breakout else (8 if x.Close>breakout_res*.98 else 0)
-        s_vol=10 if vr>=1.5 else (6 if vr>=1.1 else 0)
-        s_rsi=10 if 55<=x.RSI<=70 else (6 if 50<=x.RSI<55 or 70<x.RSI<=75 else 0)
-        score=s_tr+s_adx+s_rs+s_br+s_vol+s_rsi
-        signal="Extended" if x.RSI>75 else ("Strong bullish" if score>=80 else "Bullish" if score>=65 else "Watch" if score>=55 else "Low score")
-        return {"Symbol":sym,"Price":round(float(x.Close),2),"Score":score,"Signal":signal,
-          "Trend":"EMA aligned" if trend else "Not aligned","EMA20 rising":"Yes" if rising else "No",
-          "ADX":round(float(x.ADX),1),"+DI":round(float(x.PDI),1),"-DI":round(float(x.MDI),1),
-          "RSI":round(float(x.RSI),1),"RS vs Nifty (%)":round(float(rs),2),
-          "Volume/20D":round(float(vr),2) if pd.notna(vr) else np.nan,
-          "Breakout":"Yes" if breakout else "No","ATR%":round(float(x.ATR/x.Close*100),2),
-          "20D Breakout Level":round(float(breakout_res),2),
-          "Next Resistance Above":round(float(next_res),2) if pd.notna(next_res) else "Not found"}
-    except Exception as e: return {"Symbol":sym,"Error":str(e)[:120]}
+    st.subheader("Top qualifying opportunities")
+    if top.empty:
+        st.info("No stocks passed the filters today. Do not force a trade. Review the universe or wait for better setups.")
+    else:
+        for _, row in top.iterrows():
+            color = "green" if row["Direction"] == "BULLISH" else "red"
+            with st.container(border=True):
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Stock", row["Symbol"])
+                c2.metric("Direction", row["Direction"])
+                c3.metric("Technical score", f'{row["Score"]}/100')
+                c4.metric("Spot entry reference", f'₹{row["Entry"]:,.2f}')
+                a, b, c = st.columns(3)
+                a.metric("Underlying target", f'₹{row["Target (5%+)"]:,.2f}')
+                b.metric("Underlying stop", f'₹{row["Stop"]:,.2f}')
+                c.metric("RSI / ADX", f'{row["RSI"]} / {row["ADX"]}')
+                st.caption(
+                    f'Relative strength vs NIFTY: {row["Rel.Strength vs NIFTY"]:+.2f}% | '
+                    f'Volume ratio: {row["Volume / 20D avg"]:.2f}x | '
+                    f'EMA20 extension: {row["EMA20 extension %"]:.2f}% | '
+                    f'Data date: {row["Last data date"]}'
+                )
+                if row["Resistance warning"]:
+                    st.warning("Potential 20-day resistance lies between entry and the 5% target. Check weekly levels manually.")
+                st.info("Entry shown is the latest daily close reference, not a live executable order. Use a confirmed trigger and verify current market price.")
 
-# Top controls
-a,b,c=st.columns([1,1,2])
-with a: period=st.selectbox("History",["1y","2y","3y"],index=1)
-with b: minimum=st.selectbox("Minimum score",[50,55,60,65,70,75,80],index=2)
-with c: workers=st.slider("Parallel downloads",2,12,6)
-refresh=st.button("🔄 Refresh NSE F&O list + Scan",type="primary",use_container_width=True)
+    st.subheader("Full scan results")
+    st.dataframe(all_df.sort_values("Score", ascending=False), use_container_width=True, hide_index=True)
+    st.download_button("Download scan CSV", all_df.to_csv(index=False).encode("utf-8"),
+                       "132_scan_results.csv", "text/csv")
 
-if refresh:
-    try:
-        with st.spinner("Fetching current NSE F&O contract universe..."):
-            symbols,fo_date,source=get_nse_fo_symbols()
-        st.session_state["symbols"]=symbols
-        st.session_state["fo_date"]=fo_date
-        st.session_state["fo_source"]=source
-        st.session_state["fo_updated"]=ist_now().strftime("%d-%b-%Y %I:%M:%S %p IST")
-        st.success(f"Loaded {len(symbols)} NSE F&O stocks • {source}")
-        with st.spinner(f"Scanning {len(symbols)} stocks using daily data..."):
-            bd=yf.download("^NSEI",period=period,interval="1d",auto_adjust=True,progress=False)
-            if isinstance(bd.columns,pd.MultiIndex): bd.columns=bd.columns.get_level_values(0)
-            bench=bd.Close.dropna()
-            rows=[]
-            progress=st.progress(0)
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                fs={pool.submit(scan_one,s,bench,period):s for s in symbols}
-                for i,f in enumerate(as_completed(fs),1):
-                    rows.append(f.result()); progress.progress(i/len(fs))
-            res=pd.DataFrame(rows)
-            if "Score" in res: res=res.sort_values("Score",ascending=False,na_position="last")
-            st.session_state["results"]=res
-            st.session_state["market_updated"]=ist_now().strftime("%d-%b-%Y %I:%M:%S %p IST")
-    except Exception as e: st.error(f"Scan failed: {e}")
+st.divider()
+st.header("1-3-2 payoff builder")
+st.write(
+    "The exact legs of your 1-3-2 structure have not yet been confirmed. "
+    "This builder therefore lets you enter the legs instead of silently assuming a structure. "
+    "Use one row per option leg; quantity is the total number of contracts/lots or units as appropriate."
+)
 
-# Status / results
-if st.session_state.get("symbols"):
-    st.info(f"F&O universe: {len(st.session_state.symbols)} stocks | NSE contract date: {st.session_state.get('fo_date')} | List fetched: {st.session_state.get('fo_updated')} | Source: {st.session_state.get('fo_source')}")
-if st.session_state.get("market_updated"): st.caption("Market data scan completed: "+st.session_state.market_updated)
-if "results" in st.session_state:
-    df=st.session_state.results
-    if "Score" in df:
-        candidates=df[df.Score.fillna(-1)>=minimum]
-        st.subheader(f"Bullish candidates ({len(candidates)})")
-        st.dataframe(candidates,hide_index=True,use_container_width=True)
-        st.download_button("⬇️ Download candidates CSV",candidates.to_csv(index=False).encode(),"132_bullish_candidates.csv","text/csv")
-        with st.expander("All scanned stocks / data errors"):
-            st.dataframe(df,hide_index=True,use_container_width=True)
-    else: st.dataframe(df,use_container_width=True)
+with st.expander("Configure option legs", expanded=True):
+    st.caption("Enter premium per share/unit and quantity. Positive quantity = BUY; negative quantity = SELL.")
+    default_legs = pd.DataFrame([
+        {"Leg": "Leg 1", "Type": "CE", "Strike": 0.0, "Expiry": "Monthly", "Qty (+buy/-sell)": 1, "Entry premium": 0.0},
+        {"Leg": "Leg 2", "Type": "CE", "Strike": 0.0, "Expiry": "Monthly", "Qty (+buy/-sell)": -3, "Entry premium": 0.0},
+        {"Leg": "Leg 3", "Type": "CE", "Strike": 0.0, "Expiry": "Monthly", "Qty (+buy/-sell)": 2, "Entry premium": 0.0},
+    ])
+    legs = st.data_editor(default_legs, num_rows="fixed", use_container_width=True, key="legs_editor")
+    lot_size = st.number_input("Contract lot size (units per lot)", min_value=1, value=1, step=1)
+    brokerage_cost = st.number_input("Estimated total costs (₹)", min_value=0.0, value=0.0, step=10.0)
+    spot_entry = st.number_input("Underlying spot entry (₹)", min_value=0.0, value=0.0, step=1.0)
+    spot_target_pct = st.number_input("Underlying target movement (%)", min_value=5.0, value=5.0, step=0.5)
+    st.caption("This payoff builder calculates entry debit/credit only. Expiry payoff needs correct contract multipliers and settlement assumptions; it is not an option-pricing model.")
 
+    if st.button("Calculate 1-3-2 initial position cashflow"):
+        valid_legs = legs.copy()
+        valid_legs = valid_legs[(valid_legs["Strike"] > 0) & (valid_legs["Entry premium"] >= 0)]
+        if len(valid_legs) != 3:
+            st.error("Enter valid positive strike prices and option premiums for all three legs.")
+        else:
+            valid_legs["Cashflow ₹"] = -valid_legs["Qty (+buy/-sell)"] * valid_legs["Entry premium"] * lot_size
+            net = valid_legs["Cashflow ₹"].sum() - brokerage_cost
+            st.metric("Net initial cashflow (positive = credit)", f"₹{net:,.2f}")
+            st.dataframe(valid_legs, use_container_width=True, hide_index=True)
+            if spot_entry > 0:
+                move = spot_entry * spot_target_pct / 100
+                st.write(f"Underlying target reference: ₹{spot_entry + move:,.2f} bullish / ₹{spot_entry - move:,.2f} bearish.")
+
+st.divider()
+st.header("Required data for production accuracy")
 st.markdown("""
-### Monthly 1-3-2 workflow
-- Scan after market close; review Strong bullish/Bullish candidates.
-- Validate trend, relative strength, liquidity, option bid–ask, OI, event risk and chart levels in Kite.
-- Check exact 1-3-2 payoff, margin, maximum loss, adjustment and exit plan before entry.
+This prototype is deliberately transparent about its limits. For a dependable live system, connect:
+1. **Broker/NSE-authorised historical OHLCV feed** for daily and intraday candles.
+2. **Historical option-chain and contract data** for each monthly expiry, including bid/ask, volume, OI and IV.
+3. **Corporate actions and event calendar**.
+4. **Actual brokerage, taxes and slippage**.
+5. **Point-in-time F&O universe** for unbiased historical backtests.
 
-**Caution:** NSE can block cloud requests. If the official list download fails, app shows an error rather than silently using a hard-coded universe. Yahoo Finance daily data may be delayed/incomplete. A score is a filter—not probability of profit. Backtest and paper-trade first.
+Yahoo Finance is used only as a convenient prototype data source. It is not a substitute for broker-grade NSE data.
 """)
+st.caption("No auto-orders are placed. Paper-trade and validate out-of-sample before risking capital.")
