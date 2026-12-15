@@ -527,13 +527,26 @@ else:
                 st.markdown(f"### #{i+1} {row['Stock']} {icon} {row['Direction']}")
                 a,b,c,d=st.columns(4)
                 a.metric("Technical score",f"{row['Score']}/100")
-                b.metric("Reference price",f"₹{row['Reference price']:,.2f}", help=str(row["Price basis"]))
+                reference_label = "Live-session reference" if row["Price basis"] == "Latest completed 5m price" else "Closing-price reference"
+                b.metric(reference_label,f"₹{row['Reference price']:,.2f}")
                 c.metric("Entry trigger",f"₹{row['Entry trigger']:,.2f}")
                 d.metric("10% underlying target",f"₹{row['Underlying target (10%)']:,.2f}")
-                e,f,g=st.columns(3)
+                e,f=st.columns(2)
                 e.metric("Stop-loss",f"₹{row['Stop-loss']:,.2f}")
                 f.metric("Entry status",row["Trigger status"])
-                g.metric("Status vs recommendation",str(row["Recommendation status"]))
+
+                # Full-width status block prevents truncation on narrow mobile screens.
+                recommendation_status = str(row["Recommendation status"])
+                st.markdown("**STATUS VS RECOMMENDATION**")
+                if recommendation_status == "TARGET HIT":
+                    st.success("🎯 " + recommendation_status)
+                elif recommendation_status == "STOP-LOSS HIT":
+                    st.error("🛑 " + recommendation_status)
+                elif recommendation_status == "ENTRY TRIGGERED — IN PROGRESS":
+                    st.info("🔵 " + recommendation_status)
+                else:
+                    st.warning("⚪ " + recommendation_status)
+                st.caption(f"Status checked at {row['Status checked at']} • Reference: {row['Price basis']}")
                 st.caption(f"20D support ₹{row['20D support']:,.2f} • 20D resistance ₹{row['20D resistance']:,.2f}")
                 st.markdown("**5-minute Yahoo Finance confirmation**")
                 x1,x2,x3,x4=st.columns(4)
